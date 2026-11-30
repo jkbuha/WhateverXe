@@ -2,7 +2,7 @@
 
 This branch is WhateverXe 0.8.6 (b00t0x/WhateverXe `5a20ed2`) plus the fixes both laptops need, used with WhateverXe Graphics 0.4.5. Both machines run the **same kext**; the only per-machine difference is boot arguments.
 
-> **0.8.6 status (2026-11-30):** verified on the XPS 13 9320 (Metal 2, 1536 MB). Not yet tested on the XPS 17 9720; until it is, the 9720 repo keeps its earlier 0.8.3-base kext. Upstream 0.8.6 on its own does not accelerate the 9320; this branch's fixes are still needed.
+> **0.8.6 status (2026-11-30):** verified on the XPS 13 9320 (Metal 2, 1536 MB). The XPS 17 9720 runs its own 0.8.6 build from the `wex-9720-086` branch (the same 9720 fixes); the two branches will be rebased and unified on the next WhateverXe 0.8.x release. Upstream 0.8.6 on its own does not accelerate the 9320; this branch's fixes are still needed.
 
 | Machine | iGPU | Extra boot-args on top of the usual WhateverXe set |
 | --- | --- | --- |
