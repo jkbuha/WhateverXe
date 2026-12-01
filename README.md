@@ -94,6 +94,7 @@ These settings are unnecessary at 96MB and do not increase firmware-allocated me
 
 ### Other settings
 
+- On a Tiger Lake machine with no internal eDP panel connected, add `-wex-no-edp` to skip polling the absent panel during startup. Use this only when the internal panel is physically absent or disconnected. External DP/HDMI outputs remain available.
 - On a Tiger Lake laptop whose internal eDP panel goes dark as macOS takes over from the boot screen, try `-wex-tgl-edp-keep`. It can keep the working firmware display mode at startup, including its lower color depth. Remove the argument to let macOS select the depth normally.
 - Add `SSDT-PNLF` for internal-display brightness control.
 - GPU selection is automatic; a `device-id` override is normally unnecessary.
@@ -129,6 +130,9 @@ System sleep/wake support is **experimental**. Tested configurations are MiniBoo
 - DisplayPort reconnection can cause black screens or freezes. Tiger Lake USB-C reconnection is also unreliable; Alder Lake-S DP output/reconnection can be slow.
 - Some image-conversion operations can crash applications.
 - Tiger Lake hardware video encode is disabled by default: on some configurations it hangs the GPU in a way that cannot be recovered and freezes the desktop. Hardware encode requests fail (for example, an export reports that it cannot encode) instead of falling back to software, because macOS still selects the hardware encoder on SMBIOS models that list it. Use an application's software encoder (such as x264) where available. Hardware decode is unaffected. Add `-wex-tgl-hwenc` to re-enable it.
+- Some compute and simultaneous video workloads can still hang the GPU.
+- Low-latency hardware H.264 encoding can drop frames on Big Sur.
+- On the tested Alder Lake-H system, low-latency hardware H.264 session creation fails on Big Sur through Tahoe.
 - Safari video may occasionally drop frames. FairPlay-protected playback is unsupported.
 - Up to three displays are supported. Resolutions beyond the tested configurations remain unverified.
 - With `-wex-edp-keep`, display sleep without `-wex-edp-blank`, or a mode with a different refresh rate or color depth, trains the panel link again and can leave the internal panel dark. System sleep that powers the display hardware off is untested with `-wex-edp-blank`.
