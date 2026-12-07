@@ -184,5 +184,6 @@
   "-wex-tgl-hwenc": [],
   "-wex-tgl-no-poshfix": [],
   "-wex-tgl-no-gtfreq": [],
+  "-wex-tgl-no-csbrecheck": [],
   "-wex-noccs": []
 }

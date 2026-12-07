@@ -293,6 +293,11 @@ static bool xelpInstallNVRAMABI(KernelPatcher &patcher,size_t index,mach_vm_addr
 }
 
 XE *XE::callbackXE;
+namespace {
+using TGLCSBSoftHandler=void (*)(void *,void *,int);
+void tglCSBRecheckRun(void *streamer,void *source,int count,TGLCSBSoftHandler original,bool afterOriginal);
+void tglCSBRecheckPublish(mach_vm_address_t host);
+}
 static IOPCIDevice *xelpSelectedGPU;
 static XELP::Profile xelpSelectedProfile;
 static Display13Clock::Variant display13ClockVariant() {
@@ -15583,6 +15588,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 				auto loadSite=reinterpret_cast<uint8_t *>(address+0x3AA02);
 				hostOK=hostOK && size>0x3AA47 && !memcmp(loadSite,loadBlock,sizeof(loadBlock));
 				if (hostOK) hostOK=patcher.routeMultiple(index,host,arrsize(host),address,size);
+				if (hostOK) tglCSBRecheckPublish(orgTGLHostSWInterrupt);
                 // Qualify the complete parent bank owner, its native bank0
                 // readers and service consumer before installing retry ownership.
                 if(hostOK) {
@@ -19115,7 +19121,12 @@ void XE::wrapTGLHostIRQService(void *bridge,const uint64_t *bits) {
 }
 void XE::wrapTGLHostSWInterrupt(void *streamer,void *source,int count) {
  auto r=tglHostIRQBegin(2,streamer,reinterpret_cast<uintptr_t>(source),count,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
- FunctionCast(wrapTGLHostSWInterrupt,callbackXE->orgTGLHostSWInterrupt)(streamer,source,count);
+ auto original=reinterpret_cast<TGLCSBSoftHandler>(callbackXE->orgTGLHostSWInterrupt);
+ tglCSBRecheckRun(streamer,source,count,original,false);
+ original(streamer,source,count);
+ // Post-reset re-check (see tglCSBRecheckRun): drain CSB events posted while
+ // the native busy flag was held, after the native handler released it.
+ tglCSBRecheckRun(streamer,source,count,original,true);
  tglHostIRQEnd(r);
 }
 
@@ -19647,6 +19658,83 @@ void wexResolveAccelFence(KernelPatcher &patcher,size_t index,mach_vm_address_t 
  IORegistryEntry::getRegistryRoot()->setProperty("TGLResetErrorReportReady",guilty && meta);
 }
 
+// Post-reset context-switch re-check. The donor's software context-switch
+// handler (0x39C9C) takes a busy flag (streamer+0x1C38) by compare-and-swap. An
+// interrupt arriving while that flag is held (the hardware path calls the same
+// handler directly) takes the busy branch: it only re-signals the streamer's
+// IOInterruptEventSource (+0x58) and returns. Observed on the 9720 after a
+// recovered render/compute-domain reset (2026-12-07): a CCS idle-to-active event
+// sat in the CSB (HWSP and MMIO write pointer both posted, software head behind)
+// for 100-200 ms until IGScheduler5::checkForProgress re-signalled every
+// streamer, with RCS waiting behind it (3/3 captured stalls; 0 on a fresh boot).
+// After the native handler returns (busy flag released), drain anything posted
+// during that window by running the same handler again, bounded. Runs from the
+// existing host route on that handler (wrapTGLHostSWInterrupt); no new route. No new event
+// semantics: the native handler and our CSB12 consumer do all processing.
+// Opt-out: -wex-tgl-no-csbrecheck. Readout TGLCSBRecheckLive.
+namespace {
+bool tglCSBRecheckRequested {false};
+uint32_t tglCSBRecheck[6][4] {}; // calls, busy at entry, re-runs, re-runs that consumed events
+mach_vm_address_t tglCSBRecheckHost {}; // orgTGLHostSWInterrupt once that route exists
+bool tglCSBRecheckActive() {
+ return tglCSBRecheckRequested && tglCSBRecheckHost;
+}
+bool tglCSBPending(void *streamer,uint32_t flags,unsigned engine) {
+ auto st=static_cast<uint8_t *>(streamer);
+ if (st[0x1C00] || __atomic_load_n(reinterpret_cast<uint32_t *>(st+0x1C38),__ATOMIC_ACQUIRE)) return false;
+ // Only streamers the CSB12 consumer already owns and has proven live; the
+ // TGLCSBIO constructor panics on storage it does not recognise.
+ if (engine>=arrsize(tglCSBEngines)) return false;
+ auto &e=tglCSBEngines[engine];
+ if (e.streamer!=streamer || !e.hardwareReady || e.state.error!=TGLCSB::Error::None) return false;
+ if (tglS0ResyncRequested && (__atomic_load_n(&tglS0AsleepMask,__ATOMIC_ACQUIRE)&(1U<<engine))) return false;
+ TGLCSBIO io(streamer,flags);
+ if (io.engine!=engine) return false;
+ const auto tail=io.readTail();
+ return tail<TGLCSB::Capacity && tail!=__atomic_load_n(&e.state.head,__ATOMIC_ACQUIRE);
+}
+// Called by wrapTGLHostSWInterrupt around the native soft handler.
+void tglCSBRecheckRun(void *streamer,void *source,int count,TGLCSBSoftHandler original,bool afterOriginal) {
+ auto st=static_cast<uint8_t *>(streamer);
+ unsigned engine=arrsize(tglCSBRecheck);
+ {
+  auto descriptor=st ? *reinterpret_cast<uint8_t **>(st+0x28) : nullptr;
+  if (descriptor && descriptor[0]<arrsize(tglCSBRecheck)) engine=descriptor[0];
+ }
+ if (engine>=arrsize(tglCSBRecheck)) return;
+ if (!afterOriginal) {
+  __atomic_fetch_add(&tglCSBRecheck[engine][0],1,__ATOMIC_RELAXED);
+  if (__atomic_load_n(reinterpret_cast<uint32_t *>(st+0x1C38),__ATOMIC_ACQUIRE))
+   __atomic_fetch_add(&tglCSBRecheck[engine][1],1,__ATOMIC_RELAXED);
+  return;
+ }
+ if (!tglCSBRecheckActive()) return;
+ const uint32_t flags=source ? 0x40U : 0U; // the native handler's own flag choice
+ for (unsigned pass=0;pass<4;++pass) {
+  if (!tglCSBPending(streamer,flags,engine)) return;
+  const auto before=tglCSBEngines[engine].consumed;
+  __atomic_fetch_add(&tglCSBRecheck[engine][2],1,__ATOMIC_RELAXED);
+  original(streamer,source,count);
+  if (tglCSBEngines[engine].consumed!=before)
+   __atomic_fetch_add(&tglCSBRecheck[engine][3],1,__ATOMIC_RELAXED);
+ }
+}
+bool tglCSBRecheckSerialize(void *,void *,OSSerialize *serializer) {
+ uint32_t out[2+6*4] {1,tglCSBRecheckActive()};
+ for (unsigned i=0;i<6;++i) for (unsigned k=0;k<4;++k)
+  out[2+4*i+k]=__atomic_load_n(&tglCSBRecheck[i][k],__ATOMIC_RELAXED);
+ auto data=OSData::withBytes(out,sizeof(out));if (!data) return false;
+ const bool ok=data->serialize(serializer);data->release();return ok;
+}
+void tglCSBRecheckPublish(mach_vm_address_t host) {
+ if (host) tglCSBRecheckHost=host;
+ auto root=IORegistryEntry::getRegistryRoot();
+ const bool ready=tglCSBRecheckActive();
+ root->setProperty("TGLCSBRecheckReady",ready);
+ if (ready && !root->getProperty("TGLCSBRecheckLive"))
+  if (auto live=OSSerializer::forTarget(nullptr,tglCSBRecheckSerialize)) {root->setProperty("TGLCSBRecheckLive",live);live->release();}
+}
+}
 bool XE::installTGLCSB12(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
  KernelPatcher::RouteRequest routes[] {
   {"__ZN26IGHardwareCommandStreamer54initEP22IOGraphicsAccelerator2P10IOWorkLoopP12IGScheduler510IGHwCsType",wrapTGLCSBInit,orgTGLCSBInit},
@@ -19730,6 +19818,12 @@ bool XE::installTGLCSB12(KernelPatcher &patcher,size_t index,mach_vm_address_t a
  }
  if (ok) ok=patcher.routeMultiple(index,routes,arrsize(routes),address,size);
  auto root=IORegistryEntry::getRegistryRoot();root->setProperty("TGLCSB12Routed",ok);
+ if (ok) {
+  // Runs inside the existing host soft-interrupt route (wrapTGLHostSWInterrupt),
+  // which already owns this function's entry; no second route on it.
+  tglCSBRecheckRequested=!checkKernelArgument("-wex-tgl-no-csbrecheck");
+  tglCSBRecheckPublish(callbackXE->orgTGLHostSWInterrupt);
+ }
  if (ok) {
   auto data=OSSerializer::forTarget(nullptr,tglCSBSerialize);
   if (data) {root->setProperty("TGLCSB12Live",data);data->release();}
