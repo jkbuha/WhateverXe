@@ -20048,7 +20048,15 @@ void tglCSBRestoreHWS(void *streamer) {
 struct TGLDomainRegister { uint32_t reg; bool masked; };
 constexpr TGLDomainRegister tglDomainRegisters[] {
  {0x2050,true},{0x1A050,true},{0x20B4,false},{0x1A0A8,false},{0x1A058,false},{0x1A4D4,false},{0x1A0D4,true},
- {0x2054,false},{0x1A054,false} // RING_MAX_IDLE (Linux rc6_enable: 10); GDRST resets to 0x40
+ {0x2054,false},{0x1A054,false}, // RING_MAX_IDLE (Linux rc6_enable: 10); GDRST resets to 0x40
+ // CCS error mask (RCS EMR 0x20B4 is above). Healthy 0xFFFFFFFA, reset -> 0xFFFFFFFF.
+ {0x1A0B4,false},
+ // L3 cache control table LNCFCMOCS0..31 (0xB020..0xB09C, two 16-bit L3CC entries
+ // each). Found on the XPS 17 9720 by diffing a register dump before a CCS hang
+ // and after its reset: healthy 0x00100010/0x00300030 (UC/WB), after the reset
+ // invalid values (0x13/0x17/0x1F) and nothing reprograms them; no donor code
+ // writes this range. Linux reprograms the L3CC table on every render reset.
+ {0xB020,false},{0xB024,false},{0xB028,false},{0xB02C,false},{0xB030,false},{0xB034,false},{0xB038,false},{0xB03C,false},{0xB040,false},{0xB044,false},{0xB048,false},{0xB04C,false},{0xB050,false},{0xB054,false},{0xB058,false},{0xB05C,false},{0xB060,false},{0xB064,false},{0xB068,false},{0xB06C,false},{0xB070,false},{0xB074,false},{0xB078,false},{0xB07C,false},{0xB080,false},{0xB084,false},{0xB088,false},{0xB08C,false},{0xB090,false},{0xB094,false},{0xB098,false},{0xB09C,false}
 };
 uint32_t tglDomainRegisterValues[arrsize(tglDomainRegisters)] {};
 bool tglDomainRegistersRecorded {};
