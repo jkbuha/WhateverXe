@@ -1,9 +1,11 @@
 #include "kern_display13_color.hpp"
 #include <mach/clock.h>
+#include <kern/clock.h>
+#include <kern/thread_call.h>
 #include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
-#include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/graphics/IOGraphicsTypes.h>
 //
 //  kern_xe.cpp
@@ -29,6 +31,9 @@
 #include "kern_xelp_memory_layout.hpp"
 #include "kern_xelp_forcewake_irq.hpp"
 #include "kern_display13_resume_park.hpp"
+#include "kern_display13_scanout_readout.hpp"
+#include <kern/thread_call.h>
+#include <libkern/OSDebug.h>
 #include "kern_display13_boot.hpp"
 #include "kern_display13_dsi_trial.hpp"
 #include "kern_dsi_readout.hpp"
@@ -123,6 +128,11 @@ void endTGLBootMode(void *path) {
 #include "kern_tgl_submit_history.hpp"
 #include "kern_tgl_hang_select.hpp"
 #include "kern_tgl_recovery.hpp"
+#include "kern_tgl_encode_guard.hpp"
+#include "kern_tgl_reset_trace.hpp"
+#include "kern_tgl_context_owners.hpp"
+#include "kern_tgl_orphan_stamp.hpp"
+#include <sys/proc.h>
 #include "kern_tgl_push_wait.hpp"
 #include <kern/sched_prim.h>
 #include "kern_tgl_reset_poll.hpp"
@@ -343,6 +353,7 @@ void XE::tglRecordStartOrder(unsigned stage,void *object,unsigned ddi,
 
 
 // Exact donor parameter, initialized by its C++ constructor before start().
+static bool tglEncodeGuardReady;
 struct TGLPushImportRead {
     TGLPushWait::NoFaultCopy copy;
     bool operator()(uintptr_t address,void *output,size_t size) const {
@@ -373,33 +384,157 @@ static bool tglBlitDeferredSerialize(void *,void *,OSSerialize *serializer) {
 
 namespace {
 uint32_t tglRecoveryCalls {}, tglRecoveryReturns {};
-uint64_t tglRecoveryRecords[16][16] {};
+TGLRecovery::Probe tglRecoveryProbe {{},
+	[](void *mmio,uint32_t offset)->uint32_t {return *reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(mmio)+offset);},
+	[](unsigned us) {IODelay(us);}};
+// Record schema 127: 32 qwords, ready flag in q[31]. q[12..13,15]: Blit
+// completion (status, target, observed) (0.8.3).
+constexpr unsigned tglRecoveryWords=32;
+uint64_t tglRecoveryRecords[16][tglRecoveryWords] {};
 TGLRecovery::StampOps tglRecoveryStamp {};
-bool tglRecoverySerialize(void *,void *,OSSerialize *serializer) {
-	uint64_t data[2+16*16] {};
-	data[0]=__atomic_load_n(&tglRecoveryCalls,__ATOMIC_ACQUIRE);
-	data[1]=__atomic_load_n(&tglRecoveryReturns,__ATOMIC_ACQUIRE);
-	for (unsigned i=0;i<16;++i) {
-		if (__atomic_load_n(&tglRecoveryRecords[i][15],__ATOMIC_ACQUIRE))
-			memcpy(data+2+i*16,tglRecoveryRecords[i],sizeof(tglRecoveryRecords[i]));
+TGLResetTrace::Ring tglResetTrace;
+bool tglDisplaySyncSerialize(void *,void *,OSSerialize *serializer);
+inline uint64_t tglTraceNow() { uint64_t t {};clock_get_uptime(&t);return t; }
+bool tglResetTraceSerialize(void *,void *,OSSerialize *serializer) {
+	// Header: schema, next sequence, capacity, words. Built in the OSData.
+	const uint64_t head[4] {1,__atomic_load_n(&tglResetTrace.next,__ATOMIC_ACQUIRE),
+		TGLResetTrace::capacity,TGLResetTrace::words};
+	auto out=OSData::withCapacity(sizeof(head)+sizeof(tglResetTrace.record));if (!out) return false;
+	bool ok=out->appendBytes(head,sizeof(head)) && out->appendBytes(tglResetTrace.record,sizeof(tglResetTrace.record));
+	ok=ok && out->serialize(serializer);out->release();return ok;
+}
+// Hang forensics (schema 1), captured read-only before the native reset touches
+// the engine: live RCS registers, the stuck context's LRC state page, and the
+// 32 ring dwords before the hardware head. No writes, no donor calls.
+// q0 uptime, q1 channel|type<<32|flags<<40, q2..10 register pairs, q11..50 LRC
+// state dwords 0x1000..0x113F, q51..66 ring, q67 ok|seq<<8|mask<<32, q68 ready.
+constexpr unsigned tglHangWords=74, tglHangRecords=8;
+// q69..72: pre|post<<32 of RPNSWREQ A008, RPSTAT1 1381B4 (CAGF 19:11), RP_CONTROL
+// A024, RC_STATE A094; q73 ready. Units: 16.67 MHz (Gen9+ frequency ratio).
+constexpr uint32_t tglHangFreqRegs[4] {0xA008,0x1381B4,0xA024,0xA094};
+uint64_t *tglHangLastRecord {};
+// RC6 forensics (read-only): GT power-management registers per Linux v6.12
+// intel_rc6.c gen11_rc6_enable, sampled before (tglHangCapture) and after
+// (tglHangFinish) each reset, and live via TGLRC6Live. Question: does the
+// render-domain reset leave RC6 disabled (GPU 100% active after recovery)?
+// RC_CONTROL A090, RC_STATE A094, RC6_WAKE_RATE_LIMIT A09C, RC_EVALUATION_INTERVAL
+// A0A8, RC_IDLE_HYSTERSIS A0AC, RC_SLEEP A0B0, RC6_THRESHOLD A0B8, MEDIA_PG_IDLE
+// A0C4, RENDER_PG_IDLE A0C8, PG_ENABLE A210, RC6_CTX_INFO 8504, RC6 residency
+// 138108 (1.28 us ticks), RPSTAT1 1381B4, FORCEWAKE_ACK_GT 130044, FORCEWAKE_GT
+// A188, RCS RING_MAX_IDLE 2054.
+constexpr uint32_t tglRC6Regs[16] {0xA090,0xA094,0xA09C,0xA0A8,0xA0AC,0xA0B0,0xA0B8,0xA0C4,
+	0xA0C8,0xA210,0x8504,0x138108,0x1381B4,0x130044,0xA188,0x2054};
+uint32_t tglHangRC6[8][2][16] {};
+uint32_t tglHangLastIndex {};
+inline void tglRC6Sample(volatile uint8_t *bar,uint32_t *out) {
+	for (unsigned i=0;i<16;++i) out[i]=*reinterpret_cast<volatile uint32_t *>(bar+tglRC6Regs[i]);
+}
+constexpr uint32_t tglHangRegs[18] {0x2030,0x2034,0x2038,0x203C,0x2064,0x2068,0x206C,0x2074,
+	0x2110,0x2140,0x2168,0x2244,0x209C,0x2234,0x2238,0x23A0,0x2050,0x44050};
+uint64_t tglHangRecord[tglHangRecords][tglHangWords] {};
+uint32_t tglHangCount {};
+void tglHangCapture(void *channel) {
+	const auto n=__atomic_fetch_add(&tglHangCount,1,__ATOMIC_RELAXED);
+	auto q=tglHangRecord[n%tglHangRecords];bzero(q,sizeof(tglHangRecord[0]));
+	clock_get_uptime(&q[0]);uint64_t ok {};
+	void *accel=TGLRecovery::field<void *>(channel,0x18);
+	auto bar=accel ? TGLRecovery::field<volatile uint8_t *>(accel,0x1240) : nullptr;
+	uint32_t head {};
+	if (bar) {
+		auto rd=[&](uint32_t r){return *reinterpret_cast<volatile uint32_t *>(bar+r);};
+		for (unsigned i=0;i<18;i+=2) q[2+i/2]=rd(tglHangRegs[i])|static_cast<uint64_t>(rd(tglHangRegs[i+1]))<<32;
+		head=static_cast<uint32_t>(q[2]>>32);ok|=1;
+		for (unsigned i=0;i<4;++i) q[69+i]=rd(tglHangFreqRegs[i]);
+		tglRC6Sample(bar,tglHangRC6[n%tglHangRecords][0]);
 	}
-	auto out=OSData::withBytes(data,sizeof(data));if (!out) return false;
-	const bool ok=out->serialize(serializer);out->release();return ok;
+	void *ring=TGLRecovery::field<void *>(channel,0x130);
+	void *ctx=ring ? TGLRecovery::field<void *>(ring,0x20) : nullptr;
+	void *ch=ctx ? TGLRecovery::field<void *>(ctx,0xB8) : nullptr;
+	q[1]=(ch ? TGLRecovery::field<uint32_t>(ch,0x20) : 0xFFFFFFFFu)|
+		static_cast<uint64_t>(ctx ? TGLRecovery::field<uint8_t>(ctx,0x6C) : 0xFF)<<32|
+		static_cast<uint64_t>(ctx ? TGLRecovery::field<uint8_t>(ctx,0x6E) : 0xFF)<<40;
+	void *imageBuffer=ctx ? TGLRecovery::field<void *>(ctx,0x98) : nullptr;
+	auto image=imageBuffer ? TGLRecovery::field<const uint8_t *>(imageBuffer,0x38) : nullptr;
+	if (image) { memcpy(&q[11],image+0x1000,40*8);ok|=2; }
+	void *ringBuffer=ring ? TGLRecovery::field<void *>(ring,0x80) : nullptr;
+	auto ringVA=ringBuffer ? TGLRecovery::field<const uint8_t *>(ringBuffer,0x38) : nullptr;
+	const uint32_t mask=ring ? TGLRecovery::field<uint32_t>(ring,0x90) : 0;
+	if (ringVA && mask>=0xFFF && ((mask+1)&mask)==0) {
+		auto d=reinterpret_cast<uint32_t *>(&q[51]);
+		const uint32_t end=head&0x1FFFFC;
+		for (unsigned i=0;i<32;++i)
+			d[i]=*reinterpret_cast<const uint32_t *>(ringVA+((end-128+i*4)&mask&~3u));
+		ok|=4;
+	}
+	q[67]=ok|static_cast<uint64_t>(n+1)<<8|static_cast<uint64_t>(mask)<<32;
+	tglHangLastIndex=n%tglHangRecords;
+	tglHangLastRecord=q;
+}
+// After the native reset and replay: post-reset frequency samples, then publish.
+void tglHangFinish(void *channel) {
+	auto q=tglHangLastRecord;if (!q) return;tglHangLastRecord=nullptr;
+	void *accel=TGLRecovery::field<void *>(channel,0x18);
+	auto bar=accel ? TGLRecovery::field<volatile uint8_t *>(accel,0x1240) : nullptr;
+	if (bar) for (unsigned i=0;i<4;++i)
+		q[69+i]|=static_cast<uint64_t>(*reinterpret_cast<volatile uint32_t *>(bar+tglHangFreqRegs[i]))<<32;
+	if (bar) tglRC6Sample(bar,tglHangRC6[tglHangLastIndex][1]);
+	__atomic_store_n(&q[73],1,__ATOMIC_RELEASE);
+}
+bool tglHangSerialize(void *,void *,OSSerialize *serializer) {
+	const uint64_t head[4] {1,__atomic_load_n(&tglHangCount,__ATOMIC_ACQUIRE),tglHangRecords,tglHangWords};
+	auto out=OSData::withCapacity(sizeof(head)+sizeof(tglHangRecord));if (!out) return false;
+	bool ok=out->appendBytes(head,sizeof(head)) && out->appendBytes(tglHangRecord,sizeof(tglHangRecord));
+	ok=ok && out->serialize(serializer);out->release();return ok;
+}
+bool tglRecoverySerialize(void *,void *,OSSerialize *serializer) {
+	// Built in the OSData, not on the kernel stack (boot-stack budget).
+	const uint64_t head[2] {__atomic_load_n(&tglRecoveryCalls,__ATOMIC_ACQUIRE),
+		__atomic_load_n(&tglRecoveryReturns,__ATOMIC_ACQUIRE)};
+	auto out=OSData::withCapacity(sizeof(head)+sizeof(tglRecoveryRecords));if (!out) return false;
+	bool ok=out->appendBytes(head,sizeof(head));
+	static const uint64_t empty[tglRecoveryWords] {};
+	for (unsigned i=0;ok && i<16;++i) {
+		const bool ready=__atomic_load_n(&tglRecoveryRecords[i][tglRecoveryWords-1],__ATOMIC_ACQUIRE);
+		ok=out->appendBytes(ready ? tglRecoveryRecords[i] : empty,sizeof(tglRecoveryRecords[i]));
+	}
+	ok=ok && out->serialize(serializer);out->release();return ok;
 }
 }
 
 void XE::wrapTGLRecovery(void *channel) {
 	const auto n=__atomic_fetch_add(&tglRecoveryCalls,1,__ATOMIC_RELAXED);
 	uint64_t before {};clock_get_uptime(&before);
-	const auto result=TGLRecovery::resetAndResume(channel,tglRecoveryStamp);
+	tglHangCapture(channel);
+	{
+		// Trace the streamer of the ring being recovered (aux = channel index).
+		void *ring=TGLRecovery::field<void *>(channel,0x130);
+		void *sched=TGLRecovery::field<void *>(TGLRecovery::field<void *>(channel,0x18),0x1250);
+		const uint8_t type=TGLRecovery::field<uint8_t>(ring,0x40);
+		void *ctx=TGLRecovery::field<void *>(ring,0x20);
+		void *ch=ctx ? TGLRecovery::field<void *>(ctx,0xB8) : nullptr;
+		if (sched && type<=1) TGLResetTrace::record(tglResetTrace,before,TGLResetTrace::Recovery,
+			TGLRecovery::field<void *>(sched,0xCA0+type*8u),ch ? TGLRecovery::field<uint32_t>(ch,0x20) : UINT32_MAX,n+1);
+	}
+	// Render-domain register restore, sibling re-init and lost-work completion
+	// run in the reset path itself (wrapTGLCSBReset), whichever caller reached it.
+	const auto result=TGLRecovery::resetAndResume(channel,tglRecoveryStamp,&tglRecoveryProbe);
+	tglHangFinish(channel);
 	uint64_t after {};clock_get_uptime(&after);
 	if (n<arrsize(tglRecoveryRecords)) {
-		auto q=tglRecoveryRecords[n];q[0]=123;q[1]=n+1;q[2]=before;q[3]=after;
+		auto q=tglRecoveryRecords[n];q[0]=127;q[1]=n+1;q[2]=before;q[3]=after;
 		q[4]=reinterpret_cast<uintptr_t>(channel);q[5]=result.ring;
 		q[6]=result.context;q[7]=result.affected;q[8]=result.index;
 		q[9]=result.failuresBefore;q[10]=result.failuresAfter;q[11]=result.resetOK;
-		q[12]=static_cast<uint8_t>(result.stamp);q[13]=result.targetStamp;q[14]=result.observedStamp;
-		__atomic_store_n(&q[15],1,__ATOMIC_RELEASE);
+		// Cross-engine release: busy|semaphore<<8|stalled<<16|resets<<24|resetOK<<32, IPEHR before|after<<32.
+		const auto &r=result.release;
+		q[12]=r.busy|(r.semaphore<<8)|(r.stalled<<16)|(uint64_t(r.resets)<<24)|(uint64_t(r.resetOK)<<32);
+		q[13]=r.ipehr|(uint64_t(r.ipehrAfter)<<32);
+		// Attributed-channel stamp completion: forced | stamp before<<8 (low 24 bits) | target<<32.
+		const auto &c=result.completion;
+		q[14]=uint64_t(c.forced)|(uint64_t(c.before&0xFFFFFF)<<8)|(uint64_t(c.target)<<32);
+		// Blit completion (0.8.3): status (0 not run, 1 complete, 2 timed out), target, observed.
+		q[15]=static_cast<uint8_t>(result.stamp);q[16]=result.targetStamp;q[17]=result.observedStamp;
+		__atomic_store_n(&q[tglRecoveryWords-1],1,__ATOMIC_RELEASE);
 	}
 	__atomic_fetch_add(&tglRecoveryReturns,1,__ATOMIC_RELEASE);
 }
@@ -589,9 +724,56 @@ static bool tglCPSRestorePointer(void *context,uintptr_t caller) {
  __atomic_fetch_add(&tglCPSCounts[15],1,__ATOMIC_RELAXED);
  return true;
 }
+// POSH fields of a restored RCS image. initWithOptions fixes a safe-image clone
+// after restoreFromSafeImage (7C15E..7C25C): a non-POSH context gets CTX_CTRL
+// bit 4 cleared (masked write), a POSH context gets POSH_LRCA = its own POCS
+// buffer. beginReset (7C919) calls restoreFromSafeImage alone, so after a
+// reset every RCS context carries the golden context's CTX_CTRL bit 4 and
+// POSH_LRCA (forensics: WindowServer POSH_LRCA 402c3000 -> golden 402b4000).
+// Put back the creation-time state on the reset path; non-POSH contexts also
+// drop the inherited POSH_LRCA on both paths (NootedGreen-NP550XDA xe/noposh).
+// Counts: reset POSH relinked, reset non-POSH fixed, new non-POSH cleared,
+// declined (layout mismatch). Opt-out: -wex-tgl-no-poshfix.
+bool tglPOSHRepairEnabled {};
+uint32_t tglPOSHRepairCounts[4] {};
+static volatile uint32_t *tglPOSHImage(void *context) {
+ auto c=static_cast<uint8_t *>(context);
+ if(!c || c[0x6C]!=0 || !tglCPSCPUAddress)return nullptr;
+ auto buffer=*reinterpret_cast<uint8_t **>(c+0x98);
+ if(!buffer || *reinterpret_cast<uint64_t *>(buffer+0x20)<0x2000)return nullptr;
+ auto img=static_cast<volatile uint32_t *>(reinterpret_cast<void *(*)(void *)>(tglCPSCPUAddress)(buffer));
+ if(!img || img[0x1008/4]!=0x2244 || img[0x10D4/4]!=0x21B0)return nullptr;
+ return img;
+}
+static void tglPOSHRepair(void *context,bool reset,uint32_t saved) {
+ auto img=tglPOSHImage(context);
+ if(!img) { __atomic_fetch_add(&tglPOSHRepairCounts[3],1,__ATOMIC_RELAXED);return; }
+ auto &control=img[0x100C/4],&lrca=img[0x10D8/4];
+ if(static_cast<uint8_t *>(context)[0x6E]&0x10) {
+  if(!reset || !saved)return;
+  lrca=saved;__atomic_fetch_add(&tglPOSHRepairCounts[0],1,__ATOMIC_RELAXED);
+ } else {
+  if(reset)control=(control&0xFFEFFFEFu)|0x00100000u;
+  lrca=0;__atomic_fetch_add(&tglPOSHRepairCounts[reset ? 1 : 2],1,__ATOMIC_RELAXED);
+ }
+ asm volatile("clflush (%0)"::"r"(&control):"memory");
+ asm volatile("clflush (%0)"::"r"(&lrca):"memory");
+ asm volatile("mfence":::"memory");
+}
+bool tglPOSHRepairSerialize(void *,void *,OSSerialize *serializer) {
+ uint32_t out[5] {1};
+ for(unsigned i=0;i<4;++i)out[i+1]=__atomic_load_n(&tglPOSHRepairCounts[i],__ATOMIC_RELAXED);
+ auto data=OSData::withBytes(out,sizeof(out));if(!data)return false;
+ const bool ok=data->serialize(serializer);data->release();return ok;
+}
 bool tglCPSRestore(void *context) {
  const auto caller=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+ const bool reset=caller!=tglCPSRestoreCaller;
+ uint32_t saved {};
+ if(tglPOSHRepairEnabled && reset)
+  if(auto img=tglPOSHImage(context))saved=img[0x10D8/4];
  const bool result=FunctionCast(tglCPSRestore,tglCPSRestoreOriginal)(context);
+ if(result && tglPOSHRepairEnabled)tglPOSHRepair(context,reset,saved);
  if(result && caller==tglCPSRestoreCaller)adlnCaptureOwnedGolden(context);
  return result && tglCPSRestorePointer(context,caller) &&
   (caller!=tglCPSRestoreCaller || tglAlderLakeNGoldenRestore(context));
@@ -14256,6 +14438,370 @@ bool XE::processAlderLakeNTaskBoundary(KernelPatcher &patcher, size_t index, mac
 	return ready;
 }
 
+// Metal command-queue graphics contexts are created from one file-static copy
+// of g_cInitGfxHwCtxParamsForGraphics (0xB0BC0, loaded only by
+// IGAccelCommandQueue::createHardwareContextIfNeeded). Its flags byte 0x1C
+// includes 0x10: pair the RCS context with a POCS (position-only shading)
+// context. The donor tells user space POSH is off
+// (_kIntelSharedExFtrPoshEnable = 0), GL/compute/video contexts use 0x0C, and
+// Linux never enables POSH on Gen12 LP. Every RCS hang captured on this
+// machine is such a paired WindowServer context, stalled with its ring fully
+// consumed and both RCS and POCS not done.
+// The other copy (0xB09A4) builds the start-time init/golden context.
+// startGraphicsEngine copies that context's POCS image unconditionally, so it
+// must keep POSH (clearing it panics at boot). Non-POSH contexts restored from a
+// POSH golden image are the native GL path (initWithOptions clears CTX_CTRL
+// bit 4 and skips the POCS image). Opt-out: -wex-tgl-posh.
+static void tglInstallPOSHOff(KernelPatcher &patcher,mach_vm_address_t address,size_t size) {
+ auto root=IORegistryEntry::getRegistryRoot();
+ if (checkKernelArgument("-wex-tgl-posh")) { root->setProperty("TGLPOSHOff",false);return; }
+ static const uint8_t before[12] {0,0,0x1C,0,0,0,0,0,0,0,0,0}, after[12] {0,0,0x0C,0,0,0,0,0,0,0,0,0};
+ constexpr uint32_t queueCopy=0xB0BC0, initCopy=0xB09A4, queueLoad=0x2FD76, initLoads[2] {0x25D95,0x25DB9};
+ auto target=[&](uint32_t site)->mach_vm_address_t {
+  auto lea=reinterpret_cast<const uint8_t *>(address+site);
+  if (lea[0]!=0x48 || lea[1]!=0x8D || lea[2]!=0x35) return 0;
+  int32_t disp {};memcpy(&disp,lea+3,sizeof(disp));
+  return address+site+7+static_cast<int64_t>(disp);
+ };
+ bool ready=size>0xB0BD0 && !memcmp(reinterpret_cast<void *>(address+queueCopy),before,sizeof(before)) &&
+  !memcmp(reinterpret_cast<void *>(address+initCopy),before,sizeof(before)) &&
+  target(queueLoad)==address+queueCopy && target(initLoads[0])==address+initCopy && target(initLoads[1])==address+initCopy;
+ if (ready) {
+  auto site=reinterpret_cast<uint8_t *>(address+queueCopy);
+  KernelPatcher::LookupPatch patch {&kextIntelTGL,before,after,sizeof(before),1};
+  patcher.applyLookupPatch(&patch,site,sizeof(before)+1);
+  ready=!memcmp(site,after,sizeof(after)) && !memcmp(reinterpret_cast<void *>(address+initCopy),before,sizeof(before));
+  patcher.clearError();
+ }
+ root->setProperty("TGLPOSHOff",ready);
+ if (!ready) SYSLOG("igfx","TGL POSH-off patch not applied (donor bytes differ); graphics contexts keep POSH");
+}
+
+// GT frequency floor. Without GuC/SLPC (-disablegfxfirmware) the donor's
+// power query fails and IGHardwareCommandStreamer5::setGTFrequencyMMIO writes
+// RPNSWREQ (A008) = 0 on every submission (submitExecList 3A70A..3A74D and the
+// change-frequency timer). The GT then only runs fast because the hardware
+// raises the clock by itself; after a GDRST it stays at RPn (~100 MHz), every
+// WindowServer frame misses the progress timeout and the resets chain.
+// Same finding and fix on real TGL: joaovitoraramo/NootedGreen-NP550XDA
+// (XE-GTFREQ, JulioNectar/Hackintosh-XPS13Plus-IrisXe-Tahoe#29).
+// A request of 0 becomes 1500 MHz (the hardware clamps to RP0); non-zero
+// requests pass unchanged. Opt-out: -wex-tgl-no-gtfreq.
+namespace {
+uintptr_t tglGTFreqOriginal {};
+uint32_t tglGTFreqFloor {};       // RPNSWREQ value, 0 = off
+uint32_t tglGTFreqCounts[4] {};   // calls, zero requests raised, last in, last out
+void tglGTFreqSet(void *streamer,uint32_t value) {
+ __atomic_fetch_add(&tglGTFreqCounts[0],1,__ATOMIC_RELAXED);
+ __atomic_store_n(&tglGTFreqCounts[2],value,__ATOMIC_RELAXED);
+ if (!value && tglGTFreqFloor) { value=tglGTFreqFloor;__atomic_fetch_add(&tglGTFreqCounts[1],1,__ATOMIC_RELAXED); }
+ __atomic_store_n(&tglGTFreqCounts[3],value,__ATOMIC_RELAXED);
+ FunctionCast(tglGTFreqSet,tglGTFreqOriginal)(streamer,value);
+}
+bool tglGTFreqSerialize(void *,void *,OSSerialize *serializer) {
+ uint32_t out[6] {1,tglGTFreqFloor};
+ for (unsigned i=0;i<4;++i) out[2+i]=__atomic_load_n(&tglGTFreqCounts[i],__ATOMIC_RELAXED);
+ auto data=OSData::withBytes(out,sizeof(out));if (!data) return false;
+ const bool ok=data->serialize(serializer);data->release();return ok;
+}
+}
+// Hang-report forcewake balance. IntelAccelerator::gatherKeyRingData(IGHwCsType)
+// (donor 0x2DBAC) takes a per-engine forcewake, gathers registers, then releases
+// "ebx" at its common exit (0x2E42D: SafeForceWake(false,ebx)). ebx defaults to 4
+// (GT, A188) and every case sets and acquires its own mask, except engine type 1:
+// its jump-table entry (0x2E448[1]) lands on the exit (0x2E3D1) without acquiring.
+// encodeDebugInfo and doHangAnalysis gather every engine, so each GPU hang releases
+// the GT forcewake twice without a get. The GT count goes negative (-2 per hang,
+// measured with the forcewake probe), SafeForceWake never sees 1 -> 0 again, the
+// GT request stays asserted and RC6 residency drops to 0% until reboot (GPU Active
+// 100%, sluggish desktop after any recovered hang, 9320 and 9720). Take the GT
+// wake the donor will release for type 1. Opt-out: -wex-tgl-no-hangwake.
+namespace {
+uintptr_t tglHangWakeOriginal {};
+using TGLSafeForceWake=void (*)(void *,bool,uint32_t);
+TGLSafeForceWake tglHangWakeGet {};
+uint32_t tglHangWakeCounts[2] {}; // calls, type-1 balanced
+bool tglHangWakeGather(void *accel,uint32_t type) {
+ __atomic_fetch_add(&tglHangWakeCounts[0],1,__ATOMIC_RELAXED);
+ if (type==1 && accel && tglHangWakeGet) {
+  tglHangWakeGet(accel,true,4);
+  __atomic_fetch_add(&tglHangWakeCounts[1],1,__ATOMIC_RELAXED);
+ }
+ return FunctionCast(tglHangWakeGather,tglHangWakeOriginal)(accel,type);
+}
+bool tglHangWakeSerialize(void *,void *,OSSerialize *serializer) {
+ uint32_t out[3] {1,__atomic_load_n(&tglHangWakeCounts[0],__ATOMIC_RELAXED),__atomic_load_n(&tglHangWakeCounts[1],__ATOMIC_RELAXED)};
+ auto data=OSData::withBytes(out,sizeof(out));if (!data) return false;
+ const bool ok=data->serialize(serializer);data->release();return ok;
+}
+}
+static void tglInstallHangWakeBalance(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+ auto root=IORegistryEntry::getRegistryRoot();
+ if (checkKernelArgument("-wex-tgl-no-hangwake")) { root->setProperty("TGLHangWakeBalanceReady",false);return; }
+ const char *symbol="__ZN16IntelAccelerator17gatherKeyRingDataE10IGHwCsType";
+ const auto fn=patcher.solveSymbol<mach_vm_address_t>(index,symbol,address,size);patcher.clearError();
+ const auto wake=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN16IntelAccelerator13SafeForceWakeEbj",address,size);patcher.clearError();
+ // mov ebx,4 ; lea rcx,[rip+0x848] (jump table 0x2E448)
+ static const uint8_t mask[] {0xBB,0x04,0x00,0x00,0x00,0x48,0x8D,0x0D,0x48,0x08,0x00,0x00};
+ // exit: mov rdi,r12 ; xor esi,esi ; mov edx,ebx ; call SafeForceWake
+ static const uint8_t exit[] {0x4C,0x89,0xE7,0x31,0xF6,0x89,0xDA,0xE8};
+ bool ready=size>0x2E460 && fn==address+0x2DBAC && wake==address+0x28C2A &&
+  !memcmp(reinterpret_cast<void *>(address+0x2DBF4),mask,sizeof(mask)) &&
+  !memcmp(reinterpret_cast<void *>(address+0x2E42A),exit,sizeof(exit));
+ if (ready) {
+  int32_t entry1;memcpy(&entry1,reinterpret_cast<void *>(address+0x2E448+4),sizeof(entry1));
+  ready=entry1==static_cast<int32_t>(0x2E3D1-0x2E448);
+ }
+ if (ready) {
+  tglHangWakeGet=reinterpret_cast<TGLSafeForceWake>(wake);
+  KernelPatcher::RouteRequest route(symbol,tglHangWakeGather,tglHangWakeOriginal);
+  ready=patcher.routeMultiple(index,&route,1,address,size);patcher.clearError();
+  if (!ready) tglHangWakeGet=nullptr;
+ }
+ root->setProperty("TGLHangWakeBalanceReady",ready);
+ if (ready) if (auto live=OSSerializer::forTarget(nullptr,tglHangWakeSerialize)) {
+  root->setProperty("TGLHangWakeBalanceLive",live);live->release();
+ }
+}
+static void tglInstallGTFreqFloor(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+ auto root=IORegistryEntry::getRegistryRoot();
+ if (checkKernelArgument("-wex-tgl-no-gtfreq")) { root->setProperty("TGLGTFreqFloorReady",false);return; }
+ const uint32_t ratio=1500*3/50;  // 1500 MHz as Gen9+ RPNSWREQ ratio (16.67 MHz units, bits 31:23)
+ const char *symbol="__ZN26IGHardwareCommandStreamer518setGTFrequencyMMIOEj";
+ // push rbp; mov rbp,rsp; push r15/r14/r12/rbx; sub rsp,0x10; mov r14d,esi; mov r15,rdi
+ static const uint8_t head[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x54,0x53,0x48,0x83,0xEC,0x10,
+  0x41,0x89,0xF6,0x49,0x89,0xFF};
+ // ... mov rcx,[rcx+0x1240]; mov [rcx+0xA008],r14d
+ static const uint8_t store[] {0x48,0x8B,0x89,0x40,0x12,0x00,0x00,0x44,0x89,0xB1,0x08,0xA0,0x00,0x00};
+ const auto fn=patcher.solveSymbol<mach_vm_address_t>(index,symbol,address,size);
+ bool ready=size>0x3BFE0 && fn==address+0x3BF6E &&
+  !memcmp(reinterpret_cast<void *>(fn),head,sizeof(head)) &&
+  !memcmp(reinterpret_cast<void *>(address+0x3BFBF),store,sizeof(store));
+ patcher.clearError();
+ if (ready) {
+  tglGTFreqFloor=ratio<<23;
+  KernelPatcher::RouteRequest route(symbol,tglGTFreqSet,tglGTFreqOriginal);
+  ready=patcher.routeMultiple(index,&route,1,address,size);
+  if (!ready) tglGTFreqFloor=0;
+  patcher.clearError();
+ }
+ root->setProperty("TGLGTFreqFloorReady",ready);
+ if (ready) if (auto live=OSSerializer::forTarget(nullptr,tglGTFreqSerialize)) {
+  root->setProperty("TGLGTFreqLive",live);live->release();
+ }
+}
+
+// Orphaned-stamp retirement (see kern_tgl_orphan_stamp.hpp). eventTimeout is
+// only acted on while restart_channel works on that same index; the reason
+// is taken from the donor's own encodeDebugInfo call on this thread.
+// Opt-out: -wex-tgl-no-orphanstamp.
+namespace {
+uintptr_t tglOrphanTimeoutOriginal {}, tglOrphanReasonOriginal {};
+uintptr_t tglOrphanCaptureThread {};
+uint32_t tglOrphanReason {};
+int tglOrphanLayout {};  // 0 unchecked, 1 known, -1 unknown
+uint32_t tglOrphanRecord[TGLOrphanStamp::recordWords] {2};
+void tglOrphanReasonCapture(void *accelerator,uint32_t reason) {
+ if (__atomic_load_n(&tglOrphanCaptureThread,__ATOMIC_RELAXED)==reinterpret_cast<uintptr_t>(current_thread()))
+  tglOrphanReason=reason;
+ FunctionCast(tglOrphanReasonCapture,tglOrphanReasonOriginal)(accelerator,reason);
+}
+bool tglOrphanLayoutKnown(void *machine) {
+ if (!tglOrphanLayout) {
+  auto vt=*reinterpret_cast<void *const *const *>(machine);
+  tglOrphanLayout=vt && TGLOrphanStamp::layoutKnown(vt[TGLOrphanStamp::slotCheckGPUProgress],
+   vt[TGLOrphanStamp::slotSignalStamp],vt[TGLOrphanStamp::slotDeviceTerminated])?1:-1;
+ }
+ return tglOrphanLayout>0;
+}
+TGLOrphanStamp::Snapshot tglOrphanSnapshot {};
+void tglOrphanNote(int index,uint32_t reason,TGLOrphanStamp::Outcome outcome,uint32_t returned,uint32_t submitted) {
+ auto &r=tglOrphanRecord;
+ __atomic_fetch_add(&r[11+(reason<7?reason:7)],1,__ATOMIC_RELAXED);
+ const uint32_t slot=__atomic_fetch_add(&r[20],1,__ATOMIC_RELAXED)%TGLOrphanStamp::historyCapacity;
+ const auto i=static_cast<unsigned>(index);
+ uint32_t *h=&r[TGLOrphanStamp::historyBase+4*slot];
+ __atomic_store_n(&h[0],(i&0xFF)|((reason&0xFF)<<8)|(static_cast<uint32_t>(outcome)<<16),__ATOMIC_RELAXED);
+ __atomic_store_n(&h[1],returned,__ATOMIC_RELAXED);
+ __atomic_store_n(&h[2],submitted,__ATOMIC_RELAXED);
+ __atomic_store_n(&h[3],i<TGLOrphanStamp::snapshotCapacity?tglOrphanSnapshot.returned[i]:0,__ATOMIC_RELAXED);
+}
+void *tglOrphanEventTimeout(void *machine,int index) {
+ if (!TGLOrphanStamp::restartingIndex(machine,index))
+  return FunctionCast(tglOrphanEventTimeout,tglOrphanTimeoutOriginal)(machine,index);
+ const auto self=reinterpret_cast<uintptr_t>(current_thread());
+ tglOrphanReason=UINT32_MAX;
+ __atomic_store_n(&tglOrphanCaptureThread,self,__ATOMIC_RELAXED);
+ void *channel=FunctionCast(tglOrphanEventTimeout,tglOrphanTimeoutOriginal)(machine,index);
+ __atomic_store_n(&tglOrphanCaptureThread,0,__ATOMIC_RELAXED);
+ const uint32_t reason=tglOrphanReason;
+ const bool layout=tglOrphanLayoutKnown(machine);
+ // A channel means restart_channel resets now: record the baseline first.
+ if (channel && TGLOrphanStamp::takeSnapshot(machine,layout,tglOrphanSnapshot))
+  __atomic_store_n(&tglOrphanRecord[19],tglOrphanSnapshot.generation,__ATOMIC_RELAXED);
+ const auto r=TGLOrphanStamp::retire(machine,index,channel,reason,layout,&tglOrphanSnapshot);
+ __atomic_fetch_add(&tglOrphanRecord[1+static_cast<uint32_t>(r.outcome)],1,__ATOMIC_RELAXED);
+ tglOrphanNote(index,reason,r.outcome,r.returned,r.submitted);
+ if (r.outcome==TGLOrphanStamp::Outcome::Retired) {
+  __atomic_store_n(&tglOrphanRecord[1+TGLOrphanStamp::outcomes],static_cast<uint32_t>(index),__ATOMIC_RELAXED);
+  __atomic_store_n(&tglOrphanRecord[2+TGLOrphanStamp::outcomes],r.submitted-r.returned,__ATOMIC_RELAXED);
+  auto vt=*reinterpret_cast<void *const *const *>(machine);
+  reinterpret_cast<void (*)(void *,int,uint32_t)>(vt[TGLOrphanStamp::slotSignalStamp])(machine,index,0);
+  SYSLOG("igfx","TGL retired orphaned stamp index %d reason %u (%u -> %u)",index,reason,r.returned,r.submitted);
+ }
+ return channel;
+}
+bool tglOrphanSerialize(void *,void *,OSSerialize *serializer) {
+ uint32_t out[TGLOrphanStamp::recordWords];
+ for (unsigned i=0;i<TGLOrphanStamp::recordWords;++i) out[i]=__atomic_load_n(&tglOrphanRecord[i],__ATOMIC_RELAXED);
+ auto data=OSData::withBytes(out,sizeof(out));if (!data) return false;
+ const bool ok=data->serialize(serializer);data->release();return ok;
+}
+}
+static void tglInstallOrphanStamp(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+ auto root=IORegistryEntry::getRegistryRoot();
+ if (checkKernelArgument("-wex-tgl-no-orphanstamp")) { root->setProperty("TGLOrphanStampReady",false);return; }
+ const char *timeoutSymbol="__ZN19IGAccelEventMachine12eventTimeoutEi";
+ const char *reasonSymbol="__ZN16IntelAccelerator15encodeDebugInfoE15IGTimeoutReason";
+ const auto timeout=patcher.solveSymbol<mach_vm_address_t>(index,timeoutSymbol,address,size);
+ patcher.clearError();
+ const auto reason=patcher.solveSymbol<mach_vm_address_t>(index,reasonSymbol,address,size);
+ patcher.clearError();
+ bool ready=size>TGLOrphanStamp::encodeDebugInfoEntry+sizeof(TGLOrphanStamp::encodeDebugInfoPrologue) &&
+  timeout==address+TGLOrphanStamp::eventTimeoutEntry && reason==address+TGLOrphanStamp::encodeDebugInfoEntry &&
+  !memcmp(reinterpret_cast<void *>(timeout),TGLOrphanStamp::eventTimeoutPrologue,sizeof(TGLOrphanStamp::eventTimeoutPrologue)) &&
+  !memcmp(reinterpret_cast<void *>(reason),TGLOrphanStamp::encodeDebugInfoPrologue,sizeof(TGLOrphanStamp::encodeDebugInfoPrologue));
+ if (ready) {
+  // Reason capture first: an eventTimeout route without it would only ever see UINT32_MAX.
+  KernelPatcher::RouteRequest capture(reasonSymbol,tglOrphanReasonCapture,tglOrphanReasonOriginal);
+  ready=patcher.routeMultiple(index,&capture,1,address,size);
+  patcher.clearError();
+  if (ready) {
+   KernelPatcher::RouteRequest route(timeoutSymbol,tglOrphanEventTimeout,tglOrphanTimeoutOriginal);
+   ready=patcher.routeMultiple(index,&route,1,address,size);
+   patcher.clearError();
+  }
+ }
+ root->setProperty("TGLOrphanStampReady",ready);
+ if (ready) if (auto live=OSSerializer::forTarget(nullptr,tglOrphanSerialize)) {
+  root->setProperty("TGLOrphanStampLive",live);live->release();
+ }
+}
+
+// Lilu's trampoline pool (KernelPatcher::tempExecutableMemory, 4096 bytes,
+// shared by every Lilu plugin) is private; read its fill offset through the
+// standard explicit-instantiation access idiom. Diagnostic only.
+namespace {
+struct TGLLiluPoolTag { using type=size_t KernelPatcher::*; friend type tglLiluPoolMember(TGLLiluPoolTag); };
+template<typename Tag,typename Tag::type Member> struct TGLLiluPoolRob {
+ friend typename Tag::type tglLiluPoolMember(Tag) { return Member; }
+};
+template struct TGLLiluPoolRob<TGLLiluPoolTag,&KernelPatcher::tempExecutableMemoryOff>;
+uint32_t tglLiluPool[4] {};  // [0] before RCS profile, [1] before late hooks, [2] after late hooks, [3] pool size
+}
+static void tglRecordLiluPool(KernelPatcher &patcher,unsigned slot) {
+ if (slot>2) return;
+ tglLiluPool[slot]=static_cast<uint32_t>(patcher.*tglLiluPoolMember(TGLLiluPoolTag{}));
+ tglLiluPool[3]=4096;  // KernelPatcher::TempExecutableMemorySize (private) in Lilu 1.7.x
+ IORegistryEntry::getRegistryRoot()->setProperty("WEXLiluTrampolinePool",tglLiluPool,sizeof(tglLiluPool));
+}
+static void tglInstallLateRecoveryHooks(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+ tglRecordLiluPool(patcher,1);
+ tglInstallHangWakeBalance(patcher,index,address,size);
+ tglInstallOrphanStamp(patcher,index,address,size);
+ tglRecordLiluPool(patcher,2);
+}
+
+// Hardware encode admission (see kern_tgl_encode_guard.hpp). Counters are
+// relaxed statistics only; rejection never depends on them.
+namespace {
+uint32_t tglEncodeRejected[TGLEncodeGuard::Count] {};
+bool tglEncodeLogged {};
+bool tglEncodeGuardSerialize(void *,void *,OSSerialize *serializer) {
+ uint32_t q[1+TGLEncodeGuard::Count] {1};
+ for(uint32_t i=0;i<TGLEncodeGuard::Count;++i)q[1+i]=__atomic_load_n(&tglEncodeRejected[i],__ATOMIC_RELAXED);
+ auto data=OSData::withBytes(q,sizeof(q));if(!data)return false;
+ const bool ok=data->serialize(serializer);data->release();return ok;
+}
+template<TGLEncodeGuard::Path P> void tglEncodeReject(void *,void *info) {
+ TGLEncodeGuard::reject(info);
+ __atomic_fetch_add(&tglEncodeRejected[P],1,__ATOMIC_RELAXED);
+ bool expected=false;
+ if(__atomic_compare_exchange_n(&tglEncodeLogged,&expected,true,false,__ATOMIC_RELAXED,__ATOMIC_RELAXED))
+  SYSLOG("igfx","TGL hardware encode stream rejected (path %u); use -wex-tgl-hwenc to allow",static_cast<unsigned>(P));
+}
+// Returns true when encode is either explicitly allowed or fully guarded.
+// A partial install is impossible: every site is qualified before any route.
+bool tglInstallEncodeGuard(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+ auto root=IORegistryEntry::getRegistryRoot();
+ if(checkKernelArgument("-wex-tgl-hwenc")) {root->setProperty("TGLHardwareEncode","allowed");return true;}
+ const auto base=reinterpret_cast<const uint8_t *>(address);
+ bool ready=true;
+ for(uint32_t i=0;i<TGLEncodeGuard::Count;++i) {
+  // MediaKernel is NOT guarded: the video driver also submits media-kernel
+  // tokens for ordinary playback post-processing (colour conversion/scaling of
+  // decoded frames). Rejecting them left frames unwritten - green tearing on
+  // every Aerial video on the XPS 13 9320 (160 rejections, no encode session).
+  // Encode itself still goes through the three remaining encode paths.
+  if(i==TGLEncodeGuard::MediaKernel)continue;
+  const auto &site=TGLEncodeGuard::sites[i];
+  const auto solved=patcher.solveSymbol<mach_vm_address_t>(index,site.symbol,address,size);
+  patcher.clearError();
+  ready=ready && TGLEncodeGuard::qualify(static_cast<TGLEncodeGuard::Path>(i),base,size,solved);
+ }
+ if(ready) {
+  using namespace TGLEncodeGuard;
+  KernelPatcher::RouteRequest routes[] {
+   {sites[EncodingCommon].symbol,tglEncodeReject<EncodingCommon>},
+   {sites[VDENC].symbol,tglEncodeReject<VDENC>},
+   {sites[AVCPAK].symbol,tglEncodeReject<AVCPAK>},
+  };
+  ready=patcher.routeMultiple(index,routes,arrsize(routes),address,size);
+  patcher.clearError();
+ }
+ root->setProperty("TGLHardwareEncode",ready ? "guarded" : "guard-unavailable");
+ if(ready)if(auto live=OSSerializer::forTarget(nullptr,tglEncodeGuardSerialize)) {
+  root->setProperty("TGLEncodeGuardLive",live);live->release();
+ }
+ if(!ready)SYSLOG("igfx","TGL hardware encode guard unavailable: donor image does not match");
+ return ready;
+}
+
+// Hardware-context ownership map (kern_tgl_context_owners.hpp), diagnostic only.
+TGLContextOwners::Ring tglContextOwners;
+mach_vm_address_t tglContextInitOrg {};
+bool tglContextInit(void *context,void *task,const void *params,uint8_t flags) {
+ const bool ok=FunctionCast(tglContextInit,tglContextInitOrg)(context,task,params,flags);
+ if(ok) {
+  char name[TGLContextOwners::nameLength] {};proc_selfname(name,sizeof(name));
+  TGLContextOwners::note(tglContextOwners,context,proc_selfpid(),name);
+ }
+ return ok;
+}
+bool tglContextOwnersSerialize(void *,void *,OSSerialize *serializer) {
+ // Schema 1: next sequence, capacity, then 128 owners {seq, tag, pid, name[16]}.
+ const uint64_t head[3] {1,__atomic_load_n(&tglContextOwners.next,__ATOMIC_ACQUIRE),TGLContextOwners::capacity};
+ auto out=OSData::withCapacity(sizeof(head)+sizeof(tglContextOwners.slot));if(!out)return false;
+ bool ok=out->appendBytes(head,sizeof(head)) && out->appendBytes(tglContextOwners.slot,sizeof(tglContextOwners.slot));
+ ok=ok && out->serialize(serializer);out->release();return ok;
+}
+bool tglInstallContextOwners(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+ const char *init="__ZN17IGHardwareContext15initWithOptionsEP11IGAccelTaskRK23IGHardwareContextParamsh";
+ bool ready=size>TGLContextOwners::contextInitEntry+sizeof(TGLContextOwners::contextInitPrologue) &&
+  patcher.solveSymbol<mach_vm_address_t>(index,init,address,size)==address+TGLContextOwners::contextInitEntry &&
+  !memcmp(reinterpret_cast<const void *>(address+TGLContextOwners::contextInitEntry),TGLContextOwners::contextInitPrologue,sizeof(TGLContextOwners::contextInitPrologue));
+ patcher.clearError();
+ if(ready) {
+  KernelPatcher::RouteRequest owner(init,tglContextInit,tglContextInitOrg);
+  ready=patcher.routeMultiple(index,&owner,1,address,size);patcher.clearError();
+ }
+ if(ready)if(auto live=OSSerializer::forTarget(nullptr,tglContextOwnersSerialize)) {
+  IORegistryEntry::getRegistryRoot()->setProperty("TGLContextOwners",live);live->release();
+ }
+ return ready;
+}
+}
+
 // initFramebufferResource has acquired the backing but its caller has not
 // published the resource yet. Serialize with slot return under the owner lock.
 void *XE::wrapBootResourceInit(void *pipe,uint32_t index,void *resource) {
@@ -14513,6 +15059,29 @@ static void xelpVideoIRQ(void *bridge,uint64_t *events) {
 
 bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
  if(adlnDetected && tglAcceleratorRequested)dsiBackingHooksReady=processDSIBackingHooks(patcher,index,address,size);
+ // -wex-noccs (opt-in; b00t0x/WhateverXe#163, port of skmaiti2050 f2d016b+bd5940e):
+ // keep compute off the Compute Command Streamer. The donor Info.plist sets
+ // EnableMultiContext=1; TGL PRM Vol14 "Dual Context - Invalidate hang" requires
+ // CCS and RCS never run in parallel, and i915 never uses the CCS on Gen12 LP.
+ // Rename the only lookup of the key so populateAccelConfig reads its code default
+ // 0 ("Multi-Context (Compute Command Streamer) Disabled!"). Matched by content,
+ // only if the NUL-terminated key occurs exactly once in the image.
+ // WhateverXeNoCCS: {occurrences, patched}.
+ if(checkKernelArgument("-wex-noccs") && currentGraphics) {
+  static const uint8_t f[]="EnableMultiContext",r[]="EnableMultiContexX";
+  uint32_t rec[2] {};
+  auto base=reinterpret_cast<const uint8_t *>(address);
+  const uint8_t *site=nullptr;
+  for(size_t i=0;size>=sizeof(f) && i<=size-sizeof(f);i++)
+   if(base[i]=='E' && !memcmp(base+i,f,sizeof(f))) {rec[0]++;site=base+i;}
+  if(rec[0]==1) {
+   KernelPatcher::LookupPatch patch {currentGraphics,f,r,sizeof(f),1};
+   patcher.applyLookupPatch(&patch,const_cast<uint8_t *>(site),sizeof(f)+1); // Lilu needs the window one byte larger
+   rec[1]=patcher.getError()==KernelPatcher::Error::NoError && !memcmp(site,r,sizeof(r));
+  }
+  patcher.clearError();
+  IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeNoCCS",rec,sizeof(rec));
+ }
  // Framebuffer-only mode must never enter the donor accelerator probe.
  // The bring-up payload omits this bundle; also reject it if already present.
  if (!tglAcceleratorRequested) {
@@ -14545,7 +15114,24 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
  }
  const bool surfaceABIReady=tglInstallSonomaSurfaceABI(patcher,index,address,size,false);
  IORegistryEntry::getRegistryRoot()->setProperty("TGLSonomaSurfaceAcceleratorReady",surfaceABIReady);
- if(adlnDetected && (checkKernelArgument("-wex-adln-kernel-ctx") || adlnNativeRCSProfileRequested))adlnPrepareRCSProfile(patcher,index,address,size);
+ tglEncodeGuardReady=tglInstallEncodeGuard(patcher,index,address,size);
+ tglInstallContextOwners(patcher,index,address,size);
+ tglInstallGTFreqFloor(patcher,index,address,size);
+ // Hang-wake and orphan-stamp hooks are installed at the end of this function
+ // (see tglInstallLateRecoveryHooks): Lilu's shared trampoline pool is 4 KiB,
+ // and on the XPS 17 9720 either hook installed here exhausted it before the
+ // Alder Lake RCS profile route below, which then failed silently and stalled
+ // the first WindowServer submissions (2026-12-05 bisect).
+ tglRecordLiluPool(patcher,0);
+ // The Alder Lake / Raptor Lake RCS profile (adlnPrepareRCSProfile) owns the
+ // queue-context parameters at 0xB0BC0 and validates their native bytes; there
+ // POCS/POSH is handled by that profile. Patching them first (POSH off) made the
+ // profile reject and the accelerator never start (XPS 17 9720, 2026-11-16).
+ // Apply the Tiger Lake POSH-off patch only where no such profile is installed.
+ const bool adlRCSProfile=adlnDetected && (checkKernelArgument("-wex-adln-kernel-ctx") || adlnNativeRCSProfileRequested);
+ if(!adlRCSProfile)tglInstallPOSHOff(patcher,address,size);
+ else IORegistryEntry::getRegistryRoot()->setProperty("TGLPOSHOff",false);
+ if(adlRCSProfile)adlnPrepareRCSProfile(patcher,index,address,size);
    // Serialize only the two direct stores in detectEDRAM. The original
    // forcewake and 1000ms sleep remain outside the shared gate.
    {
@@ -15320,6 +15906,11 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			}
 			patcher.clearError();
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLCPSColorPipeReady",cpsOK);
+			tglPOSHRepairEnabled=cpsOK && !checkKernelArgument("-wex-tgl-no-poshfix");
+			IORegistryEntry::getRegistryRoot()->setProperty("TGLPOSHRepairReady",tglPOSHRepairEnabled);
+			if(tglPOSHRepairEnabled) if(auto live=OSSerializer::forTarget(nullptr,tglPOSHRepairSerialize)) {
+				IORegistryEntry::getRegistryRoot()->setProperty("TGLPOSHRepairLive",live);live->release();
+			}
 			// Linux Gen12 Wa_18022495364: an INDIRECT_CTX cache invalidation,
 			// distinct from ring PIPE_CONTROL. Keep the per-context batch intact.
 			bool contextCacheOK=!contextCacheRequested;
@@ -15553,11 +16144,28 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLResetDomainPollReady",recoveryOK);
 				if (recoveryOK) {
 					tglRecoveryStamp={reinterpret_cast<TGLRecovery::SubmitStamp>(submit),reinterpret_cast<TGLRecovery::WaitStamp>(address+0x41FE4)};
+					// Engine identity for the cross-engine release: ring class vtables (ZTV+0x10).
+					const auto blit=patcher.solveSymbol<mach_vm_address_t>(index,"__ZTV24IGHardwareRingBufferBlit",address,size);
+					patcher.clearError();
+					const auto main=patcher.solveSymbol<mach_vm_address_t>(index,"__ZTV24IGHardwareRingBufferMain",address,size);
+					patcher.clearError();
+					tglRecoveryProbe.engines[0]={blit ? static_cast<uintptr_t>(blit+0x10) : 0,0x22000};
+					tglRecoveryProbe.engines[1]={main ? static_cast<uintptr_t>(main+0x10) : 0,0x2000};
+					IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoveryReleaseReady",blit && main);
 					KernelPatcher::RouteRequest hook[] {{recovery,wrapTGLRecovery,orgTGLRecovery}};
 					recoveryOK=patcher.routeMultiple(index,hook,arrsize(hook),address,size);
 				}
 				if (recoveryOK) if (auto live=OSSerializer::forTarget(nullptr,tglRecoverySerialize)) {
 					IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoveryLive",live);live->release();
+				}
+				if (recoveryOK) if (auto trace=OSSerializer::forTarget(nullptr,tglResetTraceSerialize)) {
+					IORegistryEntry::getRegistryRoot()->setProperty("TGLResetTrace",trace);trace->release();
+				}
+				if (recoveryOK) if (auto hang=OSSerializer::forTarget(nullptr,tglHangSerialize)) {
+					IORegistryEntry::getRegistryRoot()->setProperty("TGLHangForensics",hang);hang->release();
+				}
+				if (recoveryOK) if (auto display=OSSerializer::forTarget(nullptr,tglDisplaySyncSerialize)) {
+					IORegistryEntry::getRegistryRoot()->setProperty("TGLDisplaySyncLive",display);display->release();
 				}
 			}
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoverySinglePassRequested",recoveryRequested);
@@ -15572,6 +16180,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLResourceDiagnosticsRemoved",true);
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLAcceleratorAdmissionReady", tglAcceleratorReady);
 			patcher.clearError();
+   tglInstallLateRecoveryHooks(patcher,index,address,size);
    tglRecordStartOrder(2,nullptr);
 			return true;
 }
@@ -17866,6 +18475,15 @@ bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
 	    OSDynamicCast(OSDictionary, that->getProperty("IOGVAHEVCDecodeCapabilities")))
 		that->setProperty("IOGVAHEVCDecode", "2");
 
+	// Without -wex-tgl-hwenc, hardware encode is refused in the kernel (see
+	// tglInstallEncodeGuard). Also withdraw the HEVC encode capability and mark
+	// the H.264 encoder restricted for VideoToolbox. Decode keys (IOGVACodec,
+	// HEVC decode, scaler, BGRA) remain; the kernel guard is authoritative.
+	if (!checkKernelArgument("-wex-tgl-hwenc")) {
+		that->removeProperty("IOGVAHEVCEncodeCapabilities");
+		that->setProperty("IOGVAEncoderRestricted", true);
+	}
+
 	if (!tglBlitScratchSize || (*tglBlitScratchSize!=0xD240 && *tglBlitScratchSize!=0xE000)) {
 		SYSLOG("igfx", "TGL blit scratch parameter mismatch");
 		return false;
@@ -18563,7 +19181,7 @@ struct TGLCSBEngine {
  void *streamer {};
  TGLCSB::State state;
  bool hardwareReady {false};
- uint64_t consumed {}, retries {}, fallback {}, resets {}, lastRaw {};
+ uint64_t consumed {}, retries {}, fallback {}, resets {}, lastRaw {}, sameContext {};
  uint32_t modeAtInit {UINT32_MAX};
 // Exact donor kIGHwCsDesc has six 0x79-byte records, IDs0..5. The scheduler's
 // `index > 4` exit is AFTER construction, so it also constructs ID5.
@@ -18626,6 +19244,170 @@ struct TGLCSBIO {
  }
 };
 
+// GFX_MODE bit 3 selects the 12-entry CSB that this consumer reads. It is set
+// once by the patched initModeRegisters, but an engine reset (GDRST) returns the
+// engine's GFX_MODE to 0 and the donor's register restore does not reinstate it:
+// the engine then writes a 6-entry CSB that the 12-entry consumer never sees, so
+// every completion after the reset is lost and the engine looks hung forever
+// (observed: engine 1 GFX_MODE 0, CSB events frozen, 13+ further resets).
+// Re-enable it on the reset path, after GDRST and before CSB pointer reset and
+// resubmission, as Linux execlists_resume -> enable_execlists does. Masked write.
+uint32_t tglCSBModeRestores[6] {};
+// Read-only reset snapshot (fixed storage, no allocation on the reset path).
+// Per engine, [0] before restore/initialize, [1] after the native reset returns:
+// {valid, engine base, GFX_MODE, CSB ptr, IMR, HWS_PGA, EXECLIST_STATUS lo, hi,
+//  RING_HEAD, RING_TAIL, RING_CTL, MI_MODE, IPEHR, ACTHD, RESET_CTL,
+//  GT intr enable 0x190030, BCS mask 0x1900A8, HWSP CSB tail (+0xBC), CSB entry 0 lo, entry 11 lo, resets}.
+uint32_t tglCSBResetSnap[6][2][21] {};
+void tglCSBSnapshot(void *streamer,unsigned slot) {
+ TGLCSBIO io(streamer,0);
+ if (io.engine>=6 || slot>1 || io.pointerReg<0x3A0) return;
+ io.acquire();
+ auto q=tglCSBResetSnap[io.engine][slot];const uint32_t base=io.pointerReg-0x3A0;
+ auto rd=[&](uint32_t off){return *reinterpret_cast<volatile uint32_t *>(io.bar+off);};
+ static constexpr uint32_t regs[] {0x29C,0x3A0,0xA8,0x80,0x234,0x238,0x34,0x30,0x3C,0x9C,0x68,0x74,0xD0};
+ q[0]=1;q[1]=base;
+ for (unsigned i=0;i<arrsize(regs);++i) q[2+i]=rd(base+regs[i]);
+ q[15]=rd(0x190030);q[16]=rd(0x1900A8);
+ q[17]=*reinterpret_cast<volatile uint32_t *>(io.hwsp+0xBC);
+ q[18]=*reinterpret_cast<volatile uint32_t *>(io.hwsp+0x40);
+ q[19]=*reinterpret_cast<volatile uint32_t *>(io.hwsp+0x40+11*8);
+ q[20]=tglCSBEngines[io.engine].resets;
+}
+bool tglCSBSnapSerialize(void *,void *,OSSerialize *serializer) {
+ auto data=OSData::withBytes(tglCSBResetSnap,sizeof(tglCSBResetSnap));if (!data) return false;
+ const bool ok=data->serialize(serializer);data->release();return ok;
+}
+void tglCSBRestoreMode(void *streamer) {
+ TGLCSBIO io(streamer,0);
+ if (io.engine>=arrsize(tglCSBModeRestores)) return;
+ io.acquire();
+ auto reg=reinterpret_cast<volatile uint32_t *>(io.bar+io.modeReg);
+ const uint32_t mode=*reg;
+ if (mode==UINT32_MAX || (mode&8)) return;
+ *reg=0x00080008;(void)*reg;
+ ++tglCSBModeRestores[io.engine];
+}
+
+// HWS_PGA (engine base +0x80) is the status page the engine writes its CSB and
+// completions to. Observed on RPL-P: after a compute (CCS) reset its HWS_PGA is 0
+// and the native reset does not reinstate it, so the engine reports into GGTT 0
+// and every later completion is lost. Gen12 render and compute share a reset
+// domain, so the same reset also wiped the render engine's HWS_PGA while the donor
+// re-initialized only CCS (WindowServer then freezes on RCS). Linux rewrites
+// HWS_PGA on every resume (set_hwsp). Record the value the donor programmed
+// before first submission and restore it on the reset path.
+uint32_t tglHWSPGA[6] {},tglHWSRestores[6] {},tglSiblingResets[6] {},tglDomainReinits {};
+uint32_t tglGuiltySkipped[6] {}; // guilty-context queued elements skipped (see tglSkipGuiltyQueue)
+uint32_t tglStampCompletions[6] {}; // per engine: in-flight channel stamps completed after reset
+// Error reporting for killed work. IOAccelFIFOChannel2::restart marks only the
+// channel IOAccel attributes the hang to: it calls
+// IOAccelFenceMachine::guiltyForHardwareReset(commandQueue, error) (or
+// setErrorOnEventFenceWithID), which writes the error into that queue's fences
+// that have not completed yet; Metal then reports the command buffer as failed.
+// A channel whose work the reset killed but which IOAccel did not attribute
+// (observed: the hung compute client) got no error, so completing its stamps made
+// the lost work look successful. Mark it the same way (error 2, as restart uses
+// for these restarts) BEFORE its stamps are completed.
+mach_vm_address_t tglFenceGuilty {};
+const OSMetaClass *tglCommandQueueMeta {};
+uint32_t tglFailedQueues[6] {},tglFenceLockBusy {},tglFenceDirect {};
+// guiltyForHardwareReset without its lock: walk the queue's fence list (+0x528,
+// next +0xA8), skip fences the event machine (accelerator+0x380, slot 0x190 =
+// testEvent on fence+0x68) reports complete, write the error into the first
+// pending one (+0xC0) and stop - exactly what the native function does under the
+// lock. Used only when that lock is held, which happens when the reset runs
+// inside IOAccel's own wait path (it holds the lock while it waits); the GPU is
+// hung and the list is not changing. Bounded walk.
+bool tglMarkFirstPendingFence(uint8_t *fences,const void *commandQueue,uint32_t error) {
+ auto accel=*reinterpret_cast<uint8_t **>(fences+0x10);
+ auto events=accel ? *reinterpret_cast<void **>(accel+0x380) : nullptr;
+ if (!events) return false;
+ using Test=bool (*)(void *,void *);
+ const auto test=(*reinterpret_cast<Test **>(events))[0x190/8];
+ auto fence=*reinterpret_cast<uint8_t * const *>(static_cast<const uint8_t *>(commandQueue)+0x528);
+ for (unsigned n=0;fence && n<4096;++n,fence=*reinterpret_cast<uint8_t **>(fence+0xA8)) {
+  if (test(events,fence+0x68)) continue;
+  *reinterpret_cast<volatile uint32_t *>(fence+0xC0)=error;
+  return true;
+ }
+ return false;
+}
+void tglFailChannel(uint8_t *owner,uint8_t *channel,unsigned engine) {
+ if (!tglFenceGuilty || !tglCommandQueueMeta || !owner || !channel) return;
+ auto queue=*reinterpret_cast<uint8_t **>(channel+0x78);
+ auto submitter=queue ? *reinterpret_cast<OSMetaClassBase **>(queue) : nullptr;
+ auto commandQueue=submitter ? OSMetaClassBase::safeMetaCast(submitter,tglCommandQueueMeta) : nullptr;
+ auto fences=*reinterpret_cast<uint8_t **>(owner+0x390);
+ if (!commandQueue || !fences) return;
+ // guiltyForHardwareReset takes the fence machine lock: never wait for it here.
+ auto lock=*reinterpret_cast<IOLock **>(fences+0x28);
+ if (!lock) return;
+ if (!IOLockTryLock(lock)) {
+  ++tglFenceLockBusy;
+  if (tglMarkFirstPendingFence(fences,commandQueue,2)) {++tglFenceDirect;if (engine<arrsize(tglFailedQueues)) ++tglFailedQueues[engine];}
+  return;
+ }
+ IOLockUnlock(lock);
+ reinterpret_cast<void (*)(void *,const void *,uint32_t)>(tglFenceGuilty)(fences,commandQueue,2);
+ if (engine<arrsize(tglFailedQueues)) ++tglFailedQueues[engine];
+}
+mach_vm_address_t tglInitModeRegisters {},tglInitHWSRegisters {};
+uint32_t tglEngineBase(const TGLCSBIO &io) {return io.modeReg>=0x29C ? io.modeReg-0x29C : 0;}
+void tglCSBRestoreHWS(void *streamer) {
+ TGLCSBIO io(streamer,0);
+ const auto base=tglEngineBase(io);
+ if (!base || io.engine>=arrsize(tglHWSPGA) || !tglHWSPGA[io.engine]) return;
+ io.acquire();
+ auto reg=reinterpret_cast<volatile uint32_t *>(io.bar+base+0x80);
+ if (*reg==tglHWSPGA[io.engine]) return;
+ *reg=tglHWSPGA[io.engine];(void)*reg;
+ ++tglHWSRestores[io.engine];
+}
+// Render-domain registers that GDRST mask 2 clears and that neither the donor's
+// restore list nor initModeRegisters/initHardwareStatusPageRegisters reinstate
+// (found on the XPS 13 9310, TGL 9A49): RING_PSMI_CTL RCS 0x2050 / CCS 0x1A050
+// (masked; IntelAccelerator::setAsyncSliceCount sets 0x10801080 = Wa_1607030317/
+// 1607186500/1607297627 only at start; without it RCS can power down inside
+// MI_WAIT_FOR_EVENT and WindowServer's scanline waits never complete), RCS EMR
+// 0x20B4, and CCS IMR 0x1A0A8, indirect-context WA pointer 0x1A058,
+// FORCE_TO_NONPRIV 0x1A4D4 and CSFE chicken 0x1A0D4 (masked) - the CCS
+// counterparts of entries the native RCS list restores. Record each once the
+// engine has processed work (values are final), restore after a domain reset;
+// masked registers as value|0xFFFF0000, as the native restore list does.
+struct TGLDomainRegister { uint32_t reg; bool masked; };
+constexpr TGLDomainRegister tglDomainRegisters[] {
+ {0x2050,true},{0x1A050,true},{0x20B4,false},{0x1A0A8,false},{0x1A058,false},{0x1A4D4,false},{0x1A0D4,true},
+ {0x2054,false},{0x1A054,false} // RING_MAX_IDLE (Linux rc6_enable: 10); GDRST resets to 0x40
+};
+uint32_t tglDomainRegisterValues[arrsize(tglDomainRegisters)] {};
+bool tglDomainRegistersRecorded {};
+uint32_t tglDomainRegisterRestores {};
+void tglRecordDomainRegisters(const TGLCSBIO &io) {
+ if (tglDomainRegistersRecorded) return;
+ for (unsigned i=0;i<arrsize(tglDomainRegisters);++i) {
+  const uint32_t v=*reinterpret_cast<volatile uint32_t *>(io.bar+tglDomainRegisters[i].reg);
+  if (v==UINT32_MAX) return; // engine or forcewake not up yet: try again later
+  tglDomainRegisterValues[i]=tglDomainRegisters[i].masked ? (v&0xFFFF) : v;
+ }
+ tglDomainRegistersRecorded=true;
+}
+void tglRestoreDomainRegisters(void *streamer) {
+ if (!tglDomainRegistersRecorded) return;
+ TGLCSBIO io(streamer,0);io.acquire();
+ for (unsigned i=0;i<arrsize(tglDomainRegisters);++i) {
+  auto reg=reinterpret_cast<volatile uint32_t *>(io.bar+tglDomainRegisters[i].reg);
+  *reg=tglDomainRegisters[i].masked ? (tglDomainRegisterValues[i]|0xFFFF0000) : tglDomainRegisterValues[i];
+ }
+ (void)*reinterpret_cast<volatile uint32_t *>(io.bar+tglDomainRegisters[0].reg);
+ ++tglDomainRegisterRestores;
+}
+void tglCSBRecordHWS(const TGLCSBIO &io) {
+ const auto base=tglEngineBase(io);
+ if (!base || io.engine>=arrsize(tglHWSPGA)) return;
+ const uint32_t v=*reinterpret_cast<volatile uint32_t *>(io.bar+base+0x80);
+ if (v && v!=UINT32_MAX && !tglHWSPGA[io.engine]) tglHWSPGA[io.engine]=v;
+}
 // Opt-in S0 Deep Idle CSB preservation (-wex-s0-csb-resync, #117 / #80).
 // Snapshots drained CSB state after native IntelAccelerator::systemWillSleep(),
 // drops spurious mid-sleep CSB interrupts, and preserves unchanged retained CSB
@@ -18723,13 +19505,51 @@ void tglCSBInitialize(void *streamer,uint32_t flags=0) {
   TGLCSB::initialize(engine.state,io);
   engine.modeAtInit=*reinterpret_cast<volatile uint32_t *>(io.bar+io.modeReg);
  }
+ tglCSBRecordHWS(io);
  *reinterpret_cast<uint32_t *>(io.streamer+0x1C04)=engine.state.head;
  engine.hardwareReady=true;++engine.resets;
 }
 
+// Read-only display-side state for RCS scanline waits (WAIT_ON_SCANLINE stalls).
+// Display registers need no GT forcewake. Only pipe A (the internal panel,
+// powered while the screen is on) is read; DE_RRMR's unmasked bit tells which
+// pipe a pending MI_WAIT_FOR_EVENT targets (bit0 A, bit8 B, bit14 C), so a
+// wait on B or C is identified without touching an unpowered power well.
+// Schema 1: [uptime, ready, DE_RRMR, PIPEDSL_A x2, PIPE_FRMCNT_A x2, TRANSCONF_A,
+//            PIPESRC_A, gap ns]. Two DSL/FRMCNT samples 200 us apart show
+// whether pipe A is actually scanning.
+bool tglDisplaySyncSerialize(void *,void *,OSSerialize *serializer) {
+ uint64_t q[10] {};clock_get_uptime(&q[0]);
+ auto owner=static_cast<uint8_t *>(tglHost.owner);
+ auto bar=owner ? *reinterpret_cast<volatile uint8_t **>(owner+0x1240) : nullptr;
+ if (bar && tglHost.barSize>=0x80000) {
+  auto rd=[&](uint32_t r){return static_cast<uint64_t>(*reinterpret_cast<volatile uint32_t *>(bar+r));};
+  q[1]=1;q[2]=rd(0x44050);
+  uint64_t t0 {},t1 {};clock_get_uptime(&t0);
+  q[3]=rd(0x70000);q[5]=rd(0x70040);
+  IODelay(200);
+  q[4]=rd(0x70000);q[6]=rd(0x70040);clock_get_uptime(&t1);
+  q[7]=rd(0x70008);q[8]=rd(0x6001C);
+  absolutetime_to_nanoseconds(t1-t0,&q[9]);
+ }
+ auto out=OSData::withBytes(q,sizeof(q));if(!out)return false;
+ const bool ok=out->serialize(serializer);out->release();return ok;
+}
+
 bool tglCSBModeSerialize(void *,void *,OSSerialize *serializer) {
- uint32_t out[7] {107};
- for (unsigned i=0;i<6;++i) out[i+1]=tglCSBEngines[i].modeAtInit;
+ // {schema, per engine x6: GFX_MODE at last init/reset, mode restores, recorded HWS_PGA,
+ //  HWS_PGA restores, sibling re-inits after a shared render/compute reset}
+ uint32_t out[54] {115};
+ out[52]=tglDomainRegisterRestores; // PSMI_CTL/EMR/CCS registers restored after a domain reset
+ out[53]=tglDomainRegistersRecorded;
+ for (unsigned i=0;i<6;++i) out[44+i]=tglFailedQueues[i]; // killed channels' command queues marked failed
+ out[50]=tglFenceLockBusy; // fence machine lock busy at marking time
+ out[51]=tglFenceDirect; // of those, marked by the lock-free walk
+ for (unsigned i=0;i<6;++i) out[38+i]=tglStampCompletions[i]; // in-flight stamps completed after reset
+ out[31]=tglDomainReinits; // render/compute domain register re-inits
+ for (unsigned i=0;i<6;++i) out[32+i]=tglGuiltySkipped[i]; // guilty-context queued elements skipped
+ for (unsigned i=0;i<6;++i) {out[i+1]=tglCSBEngines[i].modeAtInit;out[i+7]=tglCSBModeRestores[i];
+  out[i+13]=tglHWSPGA[i];out[i+19]=tglHWSRestores[i];out[i+25]=tglSiblingResets[i];}
  auto data=OSData::withBytes(out,sizeof(out));if (!data) return false;
  const bool ok=data->serialize(serializer);data->release();return ok;
 }
@@ -18746,6 +19566,85 @@ bool tglCSBSerialize(void *,void *,OSSerialize *serializer) {
  auto data=OSData::withBytes(values,sizeof(values));if (!data) return false;
  const bool ok=data->serialize(serializer);data->release();return ok;
 }
+}
+
+// Read-only live engine registers, read on each registry query (never written).
+// Per engine slot (32 x u32): {streamer valid, MMIO base, RING_TAIL, RING_HEAD, HWS_PGA,
+//  HWSTAM, RING_IMR, EXECLIST_STATUS lo, hi, GFX_MODE, CSB PTR, software CSB head,
+//  HWSP CSB write pointer (+0xBC), HWSP entry[head] lo, hi, CSB consumed,
+//  v2 [16..]: IPEHR, ACTHD, EXECLIST_SQ_CONTENTS 0x510..0x51C (4), EXECLIST_CONTROL 0x550,
+//  MI_MODE, RING_CTL, active port (streamer+0x50), port0 slot0/slot1 element non-null,
+//  port1 slot0/slot1 element non-null, streamer+0x1C3C flag, schema 2}.
+// Engine registers fall back to defaults on an engine reset; compare a healthy and
+// a reset engine to find which one the donor's restore does not reinstate.
+bool tglEngineRegsSerialize(void *,void *,OSSerialize *serializer) {
+ uint32_t out[1+6*32] {2};
+ for (unsigned i=0;i<6;++i) {
+  auto &e=tglCSBEngines[i];auto q=out+1+32*i;
+  if (!e.streamer || !e.hardwareReady) continue;
+  TGLCSBIO io(e.streamer,0);io.acquire();
+  if (io.modeReg<0x29C) continue;
+  const uint32_t base=io.modeReg-0x29C;
+  auto rd=[&](uint32_t off) {return *reinterpret_cast<volatile uint32_t *>(io.bar+base+off);};
+  q[0]=1;q[1]=base;q[2]=rd(0x30);q[3]=rd(0x34);q[4]=rd(0x80);q[5]=rd(0x98);q[6]=rd(0xA8);
+  q[7]=rd(0x234);q[8]=rd(0x238);q[9]=rd(0x29C);q[10]=*reinterpret_cast<volatile uint32_t *>(io.bar+io.pointerReg);
+  q[11]=e.state.head;q[12]=*reinterpret_cast<volatile uint32_t *>(io.hwsp+0xBC);
+  const uint64_t entry=*reinterpret_cast<volatile uint64_t *>(io.hwsp+0x40+8*(e.state.head%12));
+  q[13]=static_cast<uint32_t>(entry);q[14]=static_cast<uint32_t>(entry>>32);q[15]=static_cast<uint32_t>(e.consumed);
+  q[16]=rd(0x68);q[17]=rd(0x74);
+  for (unsigned k=0;k<4;++k) q[18+k]=rd(0x510+4*k);
+  q[22]=rd(0x550);q[23]=rd(0x9C);q[24]=rd(0x3C);
+  auto st=static_cast<uint8_t *>(e.streamer);
+  q[25]=*reinterpret_cast<uint32_t *>(st+0x50);
+  for (unsigned k=0;k<4;++k) q[26+k]=*reinterpret_cast<void **>(st+0x30+8*k)!=nullptr;
+  q[30]=st[0x1C3C];q[31]=2;
+ }
+ auto data=OSData::withBytes(out,sizeof(out));if (!data) return false;
+ const bool ok=data->serialize(serializer);data->release();return ok;
+}
+
+// Live RC6 readout (schema 1): {schema, valid, hangs, uptime ns lo, live[16],
+// hang records [8][pre,post][16]}. Same no-forcewake reads as TGLEngineRegsLive.
+// Schema 2 appends, sampled BEFORE this readout takes forcewake: the donor's
+// per-domain forcewake reference counts (IntelAccelerator+0x1290, 4-byte slots,
+// incrementForceWakeCount), the forcewake request/ack registers (GT A188/130044,
+// render A278/D84, media A540/D50, A560/D70) and RCS/CCS PSMI_CTL 2050/1A050.
+// A count or request left held after a GPU restart keeps the GT out of RC6.
+constexpr uint32_t tglRC6WakeRegs[8] {0xA188,0x130044,0xA278,0xD84,0xA540,0xD50,0xA560,0xD70};
+bool tglRC6Serialize(void *,void *,OSSerialize *serializer) {
+ uint32_t out[4+16+8*2*16+6+8+2] {2};
+ auto extra=out+4+16+8*2*16;
+ auto &e=tglCSBEngines[0];
+ if (e.streamer && e.hardwareReady) {
+  TGLCSBIO io(e.streamer,0);
+  if (io.owner && io.bar) {
+   for (unsigned i=0;i<6;++i) extra[i]=*reinterpret_cast<volatile uint32_t *>(io.owner+0x1290+4*i);
+   for (unsigned i=0;i<8;++i) extra[6+i]=*reinterpret_cast<volatile uint32_t *>(io.bar+tglRC6WakeRegs[i]);
+  }
+  io.acquire();
+  if (io.bar) {
+   extra[14]=*reinterpret_cast<volatile uint32_t *>(io.bar+0x2050);
+   extra[15]=*reinterpret_cast<volatile uint32_t *>(io.bar+0x1A050);
+   tglRC6Sample(io.bar,out+4);out[1]=1;
+   uint64_t t;clock_get_uptime(&t);uint64_t ns;absolutetime_to_nanoseconds(t,&ns);out[3]=static_cast<uint32_t>(ns/1000);
+  }
+ }
+ out[2]=__atomic_load_n(&tglHangCount,__ATOMIC_ACQUIRE);
+ memcpy(out+20,tglHangRC6,sizeof(tglHangRC6));
+ auto data=OSData::withBytes(out,sizeof(out));if (!data) return false;
+ const bool ok=data->serialize(serializer);data->release();return ok;
+}
+
+// IOAcceleratorFamily2 fence machine entry and IOAccelCommandQueue metaclass, for
+// tglFailChannel. Resolved when that kext loads; absent symbols disable marking only.
+void wexResolveAccelFence(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+ if (tglFenceGuilty) return;
+ const auto guilty=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN19IOAccelFenceMachine22guiltyForHardwareResetEP19IOAccelCommandQueuej",address,size);
+ patcher.clearError();
+ const auto meta=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN19IOAccelCommandQueue10gMetaClassE",address,size);
+ patcher.clearError();
+ if (guilty && meta) {tglCommandQueueMeta=reinterpret_cast<const OSMetaClass *>(meta);tglFenceGuilty=guilty;}
+ IORegistryEntry::getRegistryRoot()->setProperty("TGLResetErrorReportReady",guilty && meta);
 }
 
 bool XE::installTGLCSB12(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
@@ -18810,6 +19709,14 @@ bool XE::installTGLCSB12(KernelPatcher &patcher,size_t index,mach_vm_address_t a
   ok=patcher.getError()==KernelPatcher::Error::NoError && !memcmp(modeSite,modeReplace,sizeof(modeReplace));
  }
  IORegistryEntry::getRegistryRoot()->setProperty("TGLCSB12ModePatched",ok);
+ // Register-only donor setup re-run after a render/compute domain reset (wrapTGLCSBReset).
+ if (ok) {
+  tglInitModeRegisters=address+0x28E1A;
+  const auto hws=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN16IntelAccelerator31initHardwareStatusPageRegistersEv",address,size);
+  patcher.clearError();
+  tglInitHWSRegisters=hws==address+0x28F34 ? hws : 0;
+ }
+ IORegistryEntry::getRegistryRoot()->setProperty("TGLDomainReinitReady",tglInitModeRegisters && tglInitHWSRegisters);
  // The original reset writes head/tail itself before context replay. Keep those
  // stores but change their reset value, so it cannot undo initialize() above.
  const uint8_t find[] {0xB8,7,0,0,0,0x89,0x87,4,0x1C,0,0};
@@ -18826,6 +19733,9 @@ bool XE::installTGLCSB12(KernelPatcher &patcher,size_t index,mach_vm_address_t a
  if (ok) {
   auto data=OSSerializer::forTarget(nullptr,tglCSBSerialize);
   if (data) {root->setProperty("TGLCSB12Live",data);data->release();}
+  if (auto regs=OSSerializer::forTarget(nullptr,tglEngineRegsSerialize)) {root->setProperty("TGLEngineRegsLive",regs);regs->release();}
+  if (auto rc6=OSSerializer::forTarget(nullptr,tglRC6Serialize)) {root->setProperty("TGLRC6Live",rc6);rc6->release();}
+  if (auto snap=OSSerializer::forTarget(nullptr,tglCSBSnapSerialize)) {root->setProperty("TGLCSBResetSnap",snap);snap->release();}
   auto modes=OSSerializer::forTarget(nullptr,tglCSBModeSerialize);
   if (modes) {root->setProperty("TGLCSBModeAtInit",modes);modes->release();}
  }
@@ -18881,6 +19791,47 @@ bool XE::wrapTGLCSBInit(void *streamer,void *owner,void *loop,void *scheduler,un
  }
  return ok;
 }
+// Guilty-context skip. The native reset skips the hung (in-flight) element by
+// rewriting only its stamp into the freshly reset ring, but the same context's
+// queued elements are only marked for later replay (flag 0x8). When the owner
+// process is dying (teardown waits in IGAccelCommandQueue::commandQueueStop ->
+// finishEvent while holding the accelerator lock), that replay never comes; the
+// waited stamp never completes and eventTimeout reports no culprit because the
+// engine is not running that context: a permanent deadlock (observed, with
+// WindowServer and IGAccelEventMachine blocked behind IOServiceTerminateThread).
+// Linux skips every pending request of the guilty context. Mark them with the
+// donor's own stamp-only flag (0x2) so its loop completes their stamps instead.
+// Engine-reset path only, never for a sibling re-init.
+bool tglSiblingReinit {};
+void tglSkipGuiltyQueue(void *streamer,unsigned engine) {
+ auto st=static_cast<uint8_t *>(streamer);
+ const uint32_t port=*reinterpret_cast<uint32_t *>(st+0x50);
+ if (port>1) return;
+ auto element=*reinterpret_cast<uint8_t **>(st+0x30+16*port);
+ auto context=element ? *reinterpret_cast<uint8_t **>(element) : nullptr;
+ auto channel=context ? *reinterpret_cast<uint8_t **>(context+0xB8) : nullptr;
+ auto ring=channel ? *reinterpret_cast<uint8_t **>(channel+0x130) : nullptr;
+ auto owner=*reinterpret_cast<uint8_t **>(st+0x20);
+ if (!ring || !owner) return;
+ const int32_t slot=*reinterpret_cast<int32_t *>(ring+0x38);
+ if (slot<0 || slot>64) return;
+ auto queue=*reinterpret_cast<uint8_t **>(owner+0xAA0+8*slot);
+ if (!queue) return;
+ uint64_t head=*reinterpret_cast<uint64_t *>(queue+0x4000);
+ const uint64_t tail=*reinterpret_cast<uint64_t *>(queue+0x4048);
+ using Matches=bool (*)(void *,void *);
+ for (unsigned n=0;head!=tail && n<0x200;++n,head=(head+1)&0x1FF) {
+  auto entry=queue+(head<<5);
+  auto object=*reinterpret_cast<void **>(entry);
+  if (!object) continue;
+  if (!reinterpret_cast<Matches>((*reinterpret_cast<void ***>(object))[0x40/8])(object,context)) continue;
+  auto &flags=*reinterpret_cast<uint32_t *>(entry+0x1C);
+  if (flags&2) continue;
+  flags|=2;
+  if (engine<arrsize(tglGuiltySkipped)) ++tglGuiltySkipped[engine];
+ }
+}
+
 void XE::wrapTGLCSBWake(void *streamer) {
  if (!tglS0ResyncRequested || !tglS0SleepHookRouted) {
   tglCSBInitialize(streamer);
@@ -18941,8 +19892,73 @@ void XE::wrapTGLCSBWake(void *streamer) {
  __sync_fetch_and_and(&tglS0AsleepMask,~(1U<<engineIdx));
 }
 void XE::wrapTGLCSBReset(void *streamer) {
+ tglCSBSnapshot(streamer,0);
+ TGLResetTrace::record(tglResetTrace,tglTraceNow(),TGLResetTrace::ResetBefore,streamer,0,0);
+ // Runs after GDRST and the donor's register restore, before CSB reset and
+ // resubmission. Gen12 render and compute share one reset domain: resetting either
+ // resets both, and the reset clears registers the donor programs only at start:
+ // RCU_MODE CCS enable (0x14800; without it the compute engine silently ignores
+ // every ELSQ load), GFX_MODE (12-entry CSB), FORCE_TO_NONPRIV whitelists and
+ // HWS_PGA. Observed after one CCS reset: CCS SQ loaded, EXECLIST_STATUS idle, no
+ // CSB event ever. Re-run the donor's own register-only setup for the domain, as
+ // Linux re-applies engine workarounds, mode and HWS on every engine resume.
+ unsigned self=arrsize(tglCSBEngines);uint32_t selfBase=0;uint8_t *owner=nullptr;
+ {TGLCSBIO io(streamer,0);self=io.engine;selfBase=tglEngineBase(io);owner=io.owner;}
+ auto renderDomain=[](uint32_t base){return base==0x2000 || base==0x1A000;};
+ const bool domain=renderDomain(selfBase);
+ // Find siblings this reset wiped BEFORE anything is restored (their HWS_PGA is
+ // gone); they need their own CSB reset and resubmission afterwards.
+ bool wiped[arrsize(tglCSBEngines)] {};
+ if (domain) for (unsigned i=0;i<arrsize(tglCSBEngines) && i<arrsize(tglHWSPGA);++i) {
+  auto &e=tglCSBEngines[i];
+  if (i==self || !e.streamer || !e.hardwareReady || !tglHWSPGA[i]) continue;
+  TGLCSBIO io(e.streamer,0);const auto base=tglEngineBase(io);
+  if (!renderDomain(base)) continue;
+  io.acquire();wiped[i]=*reinterpret_cast<volatile uint32_t *>(io.bar+base+0x80)!=tglHWSPGA[i];
+ }
+ if (domain && owner && tglInitModeRegisters && tglInitHWSRegisters) {
+  TGLCSBIO io(streamer,0);io.acquire();
+  reinterpret_cast<void (*)(void *)>(tglInitModeRegisters)(owner);
+  reinterpret_cast<void (*)(void *)>(tglInitHWSRegisters)(owner);
+  ++tglDomainReinits;
+ }
+ if (domain) tglRestoreDomainRegisters(streamer);
+ tglCSBRestoreHWS(streamer);
+ tglCSBRestoreMode(streamer);
  tglCSBInitialize(streamer);
+ if (!tglSiblingReinit) tglSkipGuiltyQueue(streamer,self);
+ // The reset kills this engine's in-flight element. IOAccel attributes the hang to
+ // one channel (often the waiter, e.g. WindowServer), but the channel that owned
+ // the killed work here may be another (observed: the hung compute client never
+ // completed). Note its stamp index before the native reset consumes the element.
+ int32_t killedStamp=-1;uint8_t *killedChannel=nullptr;
+ {
+  auto st=static_cast<uint8_t *>(streamer);
+  const uint32_t port=*reinterpret_cast<uint32_t *>(st+0x50);
+  auto element=port<=1 ? *reinterpret_cast<uint8_t **>(st+0x30+16*port) : nullptr;
+  auto context=element ? *reinterpret_cast<uint8_t **>(element) : nullptr;
+  auto channel=context ? *reinterpret_cast<uint8_t **>(context+0xB8) : nullptr;
+  if (channel) {killedStamp=*reinterpret_cast<int32_t *>(channel+0x20);killedChannel=channel;}
+ }
  FunctionCast(wrapTGLCSBReset,callbackXE->orgTGLCSBReset)(streamer);
+ // Its outstanding events can no longer complete on the GPU: complete them to the
+ // last issued value (event machine = accelerator+0x380), as for the attributed
+ // channel in TGLRecovery::resetAndResume. Never beyond the last issued value.
+ if (killedStamp>=0 && owner) {
+  tglFailChannel(owner,killedChannel,self); // error first: it marks only fences not yet complete
+  const auto c=TGLRecovery::completeStamp(*reinterpret_cast<void **>(owner+0x380),static_cast<uint32_t>(killedStamp));
+  if (c.forced && self<arrsize(tglStampCompletions)) ++tglStampCompletions[self];
+ }
+ tglCSBSnapshot(streamer,1);
+ TGLResetTrace::record(tglResetTrace,tglTraceNow(),TGLResetTrace::ResetAfter,streamer,0,0);
+ // Same reset processing for each wiped sibling (it resubmits its own in-flight
+ // element, if any). Its HWS_PGA is now restored, so it cannot recurse back.
+ for (unsigned i=0;i<arrsize(tglCSBEngines);++i) if (wiped[i]) {
+  ++tglSiblingResets[i];
+  const bool outer=tglSiblingReinit;tglSiblingReinit=true;
+  wrapTGLCSBReset(tglCSBEngines[i].streamer);
+  tglSiblingReinit=outer;
+ }
 }
 void XE::wrapTGLCSBProcess(void *streamer,uint32_t flags) {
  TGLCSBIO io(streamer,flags);
@@ -18951,6 +19967,9 @@ void XE::wrapTGLCSBProcess(void *streamer,uint32_t flags) {
   return;
  }
  auto &engine=tglCSBEngines[io.engine];
+ // First processed event proves the donor's status page is live: record it once.
+ if (io.engine<arrsize(tglHWSPGA) && !tglHWSPGA[io.engine]) tglCSBRecordHWS(io);
+ if (!tglDomainRegistersRecorded && tglEngineBase(io)==0x2000) {io.acquire();tglRecordDomainRegisters(io);}
  if (engine.streamer!=streamer ||
   *reinterpret_cast<uint32_t *>(io.streamer+0x1C04)!=engine.state.head)
   PANIC("igfx","CSB12 native/software head mismatch e=%u",io.engine);
@@ -18984,6 +20003,23 @@ void XE::wrapTGLCSBProcess(void *streamer,uint32_t flags) {
    case TGLCSB::Handler::NewQueue: handler=1;break;
    case TGLCSB::Handler::ElementSwitch: handler=2;break;
    case TGLCSB::Handler::ActiveToIdle: handler=3;break;
+   case TGLCSB::Handler::SameContextElementSwitch: {
+    // Dispatch only when the live exec list proves the event: element 0 is the
+    // away context (the donor validator's own check) and element 1 exists and
+    // is the same context. Anything else keeps the r82 fatal decision.
+    const auto active=*reinterpret_cast<uint32_t *>(io.streamer+0x50);
+    if (active>1) return false;
+    auto contextId=[&](unsigned slot)->uint32_t {
+     auto item=*reinterpret_cast<uint8_t **>(io.streamer+0x30+active*16+slot*8);
+     auto context=item ? *reinterpret_cast<uint8_t **>(item) : nullptr;
+     return context ? *reinterpret_cast<uint32_t *>(context+0x7C) : UINT32_MAX;
+    };
+    if (contextId(0)!=event.away.id || contextId(1)!=event.to.id) return false;
+    if (++engine.sameContext<=8)
+     IOLog("WhateverXe: CSB12 e=%u same-context element switch id=%u raw=%llx (#%llu)\n",
+      io.engine,event.away.id,sample.raw,engine.sameContext);
+    handler=2;break;
+   }
    default: return false;
   }
   // Original validators still run inside handlers. No manufactured legacy
@@ -19002,7 +20038,11 @@ void XE::wrapTGLCSBProcess(void *streamer,uint32_t flags) {
     tglHostCSBFatal("ElementSwitch-second-item-null",words);
    }
   }
+  TGLResetTrace::record(tglResetTrace,tglTraceNow(),TGLResetTrace::CSBBefore,streamer,
+   handler|static_cast<uint32_t>(event.kind)<<8|sample.index<<16,sample.raw);
   tglCSBMethods[handler](streamer,&entry);
+  TGLResetTrace::record(tglResetTrace,tglTraceNow(),TGLResetTrace::CSBAfter,streamer,
+   handler|static_cast<uint32_t>(event.kind)<<8|sample.index<<16,sample.raw);
   if (record) {
    // Existing fixed history: native return and resulting banks, no MMIO/wait.
    uint64_t banks[12];tglHostBanks(io.streamer,banks);
@@ -19430,6 +20470,32 @@ void XE::wrapTGLHangRingDump(void *ring,void *registers) {
       c->q[5]=i;c->q[6]=gpu;c->q[7]=cpu;c->q[8]=total;c->q[9]=start;
       c->q[10]=read(cpu+start,c->bytes,size);c->q[11]=size;c->q[15]=stamp;
       break;
+     }
+     // Chained command buffers: the hung BB_ADDR can lie past the submitted
+     // extent (MI_BATCH_BUFFER_START into a continuation segment of the same
+     // pool; observed on the XPS 13 9320: oldest pending buffer 0x42086000 +
+     // 1524 bytes, BB_ADDR 0x42089ecc). Take the oldest pending entry whose
+     // start precedes BB_ADDR by at most 1 MB and read, through the same
+     // fault-safe read, its first 4 KB (the chain) and 12 KB around BB_ADDR
+     // (8 KB before, 4 KB after). q[5] |= 1<<32 marks this layout.
+     if (c->q[5]==UINT64_MAX) {
+      uint32_t best=UINT32_MAX;unsigned pick=64;uint64_t pgpu=0,pcpu=0;
+      for (unsigned i=0;i<64;++i) {
+       const auto e=c->ring+0xA0+i*32;uint32_t stamp;uint64_t gpu,cpu;
+       memcpy(&stamp,e,4);memcpy(&gpu,e+8,8);memcpy(&cpu,e+16,8);
+       const uint32_t ahead=stamp-retired;
+       if (static_cast<int32_t>(ahead)<=0 || ahead>=best || bb<gpu || bb-gpu>0x100000 ||
+           (cpu>>47)!=0x1FFFF) continue;
+       best=ahead;pick=i;pgpu=gpu;pcpu=cpu;
+      }
+      if (pick<64) {
+       const uint64_t delta=bb-pgpu,start=delta>8192 ? (delta-8192)&~3ULL : 0;
+       uint32_t stamp;memcpy(&stamp,c->ring+0xA0+pick*32,4);
+       c->q[5]=pick|(1ULL<<32);c->q[6]=pgpu;c->q[7]=pcpu;c->q[8]=0;c->q[9]=start;c->q[15]=stamp;
+       const auto head=read(pcpu,c->bytes,4096);
+       const auto tail=read(pcpu+start,c->bytes+4096,sizeof(c->bytes)-4096);
+       c->q[10]=head|(tail<<32);c->q[11]=sizeof(c->bytes);
+      }
      }
     }
    }
@@ -19876,7 +20942,9 @@ void XE::wrapTGLHostSubmit(void *streamer,uint32_t flags) {
    reinterpret_cast<uint64_t>(streamer),tglCSBEngines[0].resets,read,force);
  } else if(tglSameTailEnabled && streamer==tglCSBEngines[0].streamer)tglSameTailState.previous={};
  if(renderWakeOwner)tglSubmitHistoryRecord(renderWakeOwner,streamer,n,0);
+ TGLResetTrace::record(tglResetTrace,tglTraceNow(),TGLResetTrace::SubmitBefore,streamer,flags,0);
  FunctionCast(wrapTGLHostSubmit,callbackXE->orgTGLHostSubmit)(streamer,flags);
+ TGLResetTrace::record(tglResetTrace,tglTraceNow(),TGLResetTrace::SubmitAfter,streamer,flags,0);
  if(renderWakeOwner)tglSubmitHistoryRecord(renderWakeOwner,streamer,n,1);
  adlnQueueTraceSubmitFinish(queueTraceMask,renderWakeOwner);
  if(executionSlot!=UINT32_MAX) {

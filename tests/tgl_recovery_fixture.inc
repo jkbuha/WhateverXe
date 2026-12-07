@@ -1,4 +1,5 @@
 #include "kern_tgl_recovery.hpp"
+#include "../WhateverXe/kern_tgl_reset_trace.hpp"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -6,17 +7,24 @@
 
 namespace {
 alignas(16) uint8_t channel[0x180],affected[0x180],ring[0x100],context[0xD0];
-alignas(16) uint8_t owner[0x1300],otherOwner[0x1300],scheduler[0x200],otherScheduler[0x200];
-alignas(16) uint8_t events[0x10],otherEvents[0x10],ringVT[0x200],schedulerVT[0x200],eventsVT[0x200];
+alignas(16) uint8_t owner[0x1300],otherOwner[0x1300],scheduler[0x1000],otherScheduler[0x1000];
+alignas(16) uint8_t events[0x800],otherEvents[0x800],ringVT[0x200],schedulerVT[0x200],eventsVT[0x200];
 uint32_t tglRecoveryCalls {},tglRecoveryReturns {};
-uint64_t tglRecoveryRecords[16][16] {},ticks {};
+constexpr unsigned tglRecoveryWords=32;
+uint64_t tglRecoveryRecords[16][tglRecoveryWords] {},ticks {};
 unsigned resets,resumes,stage;bool nativeOK,replaceScheduler,replaceOwner,timeout,expectStamp;
 uint32_t initialFailures;
+// xps-unified wrapper extras: hang forensics, reset trace and the cross-engine
+// release probe (no MMIO reader: releaseWaiters returns before touching engines).
+TGLResetTrace::Ring tglResetTrace;
+TGLRecovery::Probe tglRecoveryProbe {};
+void tglHangCapture(void *) {}
+void tglHangFinish(void *) {}
 using TGLRecovery::field;
 
 bool reset(void *r,void *c) {
     assert(r==ring && c==context && stage++==0);++resets;
-    assert(tglRecoveryCalls==1 && !tglRecoveryReturns && !tglRecoveryRecords[0][15]);
+    assert(tglRecoveryCalls==1 && !tglRecoveryReturns && !tglRecoveryRecords[0][tglRecoveryWords-1]);
     // Reset owns this effect; the caller may only use the later native stamp.
     field<uint32_t>(affected,0x178)=0xABCDEF;
     if (replaceScheduler) field<void *>(owner,0x1250)=otherScheduler;
@@ -29,7 +37,7 @@ void resume(void *s) {
 }
 void increment(void *e,int index) {
     assert(expectStamp && e==(replaceOwner ? otherEvents : events) && index==17 && stage++==2);
-    assert(!tglRecoveryReturns && !tglRecoveryRecords[0][15]);
+    assert(!tglRecoveryReturns && !tglRecoveryRecords[0][tglRecoveryWords-1]);
 }
 void submit(void *a) {
     assert(expectStamp && a==affected && stage++==3);
@@ -70,12 +78,12 @@ int main() {
         assert(tglRecoveryCalls==1 && tglRecoveryReturns==1);
         const auto q=tglRecoveryRecords[0];
         const uint32_t failed=initial+unsigned(present && (!ok || (expectStamp && expired)));
-        assert(q[15]==1 && q[1]==1 && q[2]==1 && q[3]==2);
+        assert(q[tglRecoveryWords-1]==1 && q[1]==1 && q[2]==1 && q[3]==2);
         assert(q[4]==reinterpret_cast<uintptr_t>(channel) && q[5]==reinterpret_cast<uintptr_t>(ring));
         assert(q[6]==reinterpret_cast<uintptr_t>(context) && q[7]==reinterpret_cast<uintptr_t>(present ? affected : nullptr));
         assert(q[8]==(present ? 17U : 0U) && q[9]==(present ? initial : 0U) && q[10]==(present ? failed : 0U) && q[11]==ok);
-        assert(q[12]==(expectStamp ? (expired ? 2U : 1U) : 0U));
-        assert(q[13]==(expectStamp ? 0x12345U : 0U) && q[14]==(expectStamp ? 0x12345U-unsigned(expired) : 0U));
+        assert(q[15]==(expectStamp ? (expired ? 2U : 1U) : 0U));
+        assert(q[16]==(expectStamp ? 0x12345U : 0U) && q[17]==(expectStamp ? 0x12345U-unsigned(expired) : 0U));
         assert(field<uint32_t>(affected,0x17C)==failed && field<uint32_t>(channel,0x17C)==0);
         assert(field<uint32_t>(affected,0x178)==(expectStamp ? 0x12345U : 0xABCDEFU));
     }
