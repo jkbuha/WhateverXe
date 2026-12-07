@@ -2,6 +2,7 @@
 #include <mach/clock.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
+#include <sys/sysctl.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -656,6 +657,16 @@ static bool tglAlderLakeNGoldenRestore(void *context);
 static void adlnCaptureOwnedGolden(void *context);
 uint32_t tglCPSCounts[17] {}; // attempts, failures, GGTT, pointer, RCS, samples,
                            // bit set/unset, last7304, last21C0, ptr match/mismatch
+// -wex-ctxwa readback: {LRI pairs, samples with our batch resident, of those with 0xE18C b15 set,
+// last 0xE18C, last 0x7018, last 0x7300, samples without our batch pointer}.
+static uint32_t wexCtxWaPairs;
+static uint32_t wexCtxWaStat[6];
+static bool wexCtxWaSerialize(void *,void *,OSSerialize *serializer) {
+ uint32_t out[7] {__atomic_load_n(&wexCtxWaPairs,__ATOMIC_RELAXED)};
+ for(unsigned i=0;i<6;++i)out[i+1]=__atomic_load_n(&wexCtxWaStat[i],__ATOMIC_RELAXED);
+ auto data=OSData::withBytes(out,sizeof(out));if(!data)return false;
+ const bool ok=data->serialize(serializer);data->release();return ok;
+}
 static bool tglCPSPrepare(void *owner) {
  __atomic_fetch_add(&tglCPSCounts[0],1,__ATOMIC_RELAXED);
  auto fail=[](){__atomic_fetch_add(&tglCPSCounts[1],1,__ATOMIC_RELAXED);return false;};
@@ -690,8 +701,22 @@ static bool tglCPSPrepare(void *owner) {
  // complete TGL timer value after every context restore; no read/modify/write.
  // r160: Wa_1606931601, masked EU early-read disable. Existing multicast
  // steering is retained; this adds no CPU MMIO write or synchronization wait.
- const uint32_t batch[] {0,0x11000005,0x7304,0x02000200,0x6604,0xE0040000,0xE4F4,0x40004000,0x05000000};
- bzero(cpu,extent);memcpy(cpu,batch,sizeof(batch));
+ // -wex-ctxwa (opt-in; port of rodgod-rr/WhateverXe cc10780): the three i915/xe RCS context
+ // workarounds for GRAPHICS 12.00 in the same LRI, re-applied after every context restore:
+ //   GEN10_SAMPLER_MODE    0xE18C masked bit 15 (ENABLE_SMALLPL)                  Wa_1406941453
+ //   HIZ_CHICKEN           0x7018 masked bit 13 (HZ_DEPTH_TEST_LE_GE_OPT_DISABLE) Wa_1806527549
+ //   COMMON_SLICE_CHICKEN4 0x7300 masked bit 6  (DISABLE_TDC_LOAD_BALANCING_CALC) Wa_1606376872
+ // Readback: WEXCtxWaLive. Without the boot-arg the batch is byte-identical to before.
+ uint32_t batch[16] {0,0,0x7304,0x02000200,0x6604,0xE0040000,0xE4F4,0x40004000};unsigned nb=8;
+ if(checkKernelArgument("-wex-ctxwa")) {
+  batch[nb++]=0xE18C;batch[nb++]=0x80008000;
+  batch[nb++]=0x7018;batch[nb++]=0x20002000;
+  batch[nb++]=0x7300;batch[nb++]=0x00400040;
+ }
+ batch[1]=0x11000000|(nb-3); // MI_LOAD_REGISTER_IMM length = 2*pairs-1
+ batch[nb++]=0x05000000;     // MI_BATCH_BUFFER_END
+ __atomic_store_n(&wexCtxWaPairs,(nb-3)/2,__ATOMIC_RELAXED);
+ bzero(cpu,extent);memcpy(cpu,batch,nb*4);
  if(tglContextCacheEnabled)TGLContextCache::batch(cpu);
  // Publish CPU writes before first GPU use, independent of LLC policy.
  for(unsigned i=0;i<extent;i+=64)asm volatile("clflush (%0)"::"r"(cpu+i):"memory");
@@ -836,6 +861,59 @@ static uint32_t tglHostRPSEncode(uint32_t requested,uint32_t boost,uint32_t caps
  if(f<lo)f=lo;if(f>hi)f=hi;
  return (f*3)<<23; // 50 MHz policy units -> 16.67 MHz hardware units
 }
+// -wex-gtgov (opt-in; port of rodgod-rr/WhateverXe 9a61ab0, b00t0x/WhateverXe#176): without GuC the
+// donor leaves requested/boost (+0xEC8/+0xECC) at RP0, so the GT leaves every RC6 at maximum clock.
+// Pick the frequency from RC6 residency (0x138108, always-on range, 1.28 us units): no forcewake,
+// no wait, no MMIO write. Window >= 16 ms: busy = 1 - RC6/elapsed. >= 85 % -> RP0; >= 60 % up 1/4
+// of the range; < 30 % down 1/4; else hold. Starts at RP1. sysctl debug.wexgtgov=0 reverts live to
+// max(requested,boost); debug.wexgtgov_info shows windows/steps/current MHz/last busy %.
+static int wexGtGov=0;
+static uint32_t wexGovBusyFlag, wexGovRc6, wexGovCur, wexGovPct;
+static uint64_t wexGovNs, wexGovWin, wexGovMax, wexGovUp, wexGovDown, wexGovReset;
+static uint32_t wexGovPick(volatile uint8_t *base,uint32_t caps) {
+ const uint32_t lo=(caps>>16)&255,rp1=(caps>>8)&255,hi=caps&255;
+ if(!lo || lo>hi || hi>85)return 0;
+ if(__atomic_exchange_n(&wexGovBusyFlag,1U,__ATOMIC_ACQUIRE)) { // another thread deciding: reuse current
+  const uint32_t cur=__atomic_load_n(&wexGovCur,__ATOMIC_RELAXED);
+  return (cur>=lo && cur<=hi) ? cur : hi;
+ }
+ uint64_t t,ns;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&ns);
+ const uint32_t rc6=*reinterpret_cast<volatile uint32_t *>(base+0x138108);
+ uint32_t cur=wexGovCur;
+ const uint64_t el=ns-wexGovNs;
+ if(cur<lo || cur>hi || el>60000000000ULL) { // first call, caps changed, or >60 s gap (counter may wrap)
+  if(!cur || cur<lo || cur>hi)cur=(rp1>=lo && rp1<=hi) ? rp1 : lo;
+  else cur=lo;
+  wexGovNs=ns;wexGovRc6=rc6;wexGovReset++;
+ } else if(el>=16000000ULL) {
+  const uint64_t idle=uint64_t(rc6-wexGovRc6)*1280ULL;
+  const uint32_t busy=idle>=el ? 0 : uint32_t((el-idle)*100/el);
+  const uint32_t step=(hi-lo+3)/4 ? (hi-lo+3)/4 : 1;
+  if(busy>=85) {if(cur!=hi){cur=hi;wexGovMax++;}}
+  else if(busy>=60) {if(cur<hi){cur=cur+step>hi ? hi : cur+step;wexGovUp++;}}
+  else if(busy<30) {if(cur>lo){cur=cur<lo+step ? lo : cur-step;wexGovDown++;}}
+  wexGovNs=ns;wexGovRc6=rc6;wexGovPct=busy;wexGovWin++;
+ }
+ __atomic_store_n(&wexGovCur,cur,__ATOMIC_RELAXED);
+ __atomic_store_n(&wexGovBusyFlag,0U,__ATOMIC_RELEASE);
+ return cur;
+}
+static int wexGtGovSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;
+ int v=wexGtGov;const int e=sysctl_handle_int(oidp,&v,0,req);
+ if(!e && req->newptr){wexGtGov=v?1:0;__atomic_store_n(&wexGovCur,0U,__ATOMIC_RELAXED);}
+ return e;
+}
+static int wexGtGovInfoSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;
+ char s[192];
+ snprintf(s,sizeof(s),"on %d | cur %u MHz | busy %u%% | windows %llu | toRP0 %llu up %llu down %llu | resets %llu | last %u MHz",
+   wexGtGov,wexGovCur*50,wexGovPct,wexGovWin,wexGovMax,wexGovUp,wexGovDown,wexGovReset,
+   ((__atomic_load_n(&tglHostRPSLast,__ATOMIC_RELAXED)>>23)/3)*50);
+ return sysctl_handle_string(oidp,s,0,req);
+}
+SYSCTL_PROC(_debug,OID_AUTO,wexgtgov,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED,nullptr,0,wexGtGovSysctl,"I","");
+SYSCTL_PROC(_debug,OID_AUTO,wexgtgov_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,wexGtGovInfoSysctl,"A","");
 uint32_t tglHostPMNotify(void *controller,uint32_t priority,uint32_t event,uint64_t *usage,uint32_t *frequency) {
  __atomic_fetch_add(&tglHostRPSCalls,1ULL,__ATOMIC_RELAXED);
  auto c=static_cast<uint8_t *>(controller);
@@ -845,7 +923,9 @@ uint32_t tglHostPMNotify(void *controller,uint32_t priority,uint32_t event,uint6
    auto base=*reinterpret_cast<volatile uint8_t **>(access+0x50);
    if(base) {
     const uint32_t caps=*reinterpret_cast<volatile uint32_t *>(base+0x145998);
-    const uint32_t encoded=tglHostRPSEncode(*reinterpret_cast<uint32_t *>(c+0xec8),
+    uint32_t encoded=0;
+    if(wexGtGov) {const uint32_t f=wexGovPick(base,caps);if(f)encoded=(f*3)<<23;}
+    if(!encoded)encoded=tglHostRPSEncode(*reinterpret_cast<uint32_t *>(c+0xec8),
       *reinterpret_cast<uint32_t *>(c+0xecc),caps);
     if(encoded) {
      *frequency=encoded;
@@ -4713,6 +4793,10 @@ bool XE::xelpInstallHostRPS(KernelPatcher &patcher,size_t index,mach_vm_address_
     if(ready) {
         KernelPatcher::RouteRequest route(symbol,tglHostPMNotify,tglOriginalPMNotify);
         ready=patcher.routeMultiple(index,&route,1,address,size);patcher.clearError();
+    }
+    if(ready && checkKernelArgument("-wex-gtgov")) { // opt-in governor (b00t0x/WhateverXe#176)
+        wexGtGov=1;
+        sysctl_register_oid(&sysctl__debug_wexgtgov);sysctl_register_oid(&sysctl__debug_wexgtgov_info);
     }
     return ready;
 }
@@ -16417,6 +16501,9 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			if(auto live=OSSerializer::forTarget(nullptr,tglCPSSerialize)) {
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLCPSColorPipeLive",live);live->release();
 			}
+			if(checkKernelArgument("-wex-ctxwa"))if(auto live=OSSerializer::forTarget(nullptr,wexCtxWaSerialize)) {
+				IORegistryEntry::getRegistryRoot()->setProperty("WEXCtxWaLive",live);live->release();
+			}
 			if(auto live=OSSerializer::forTarget(nullptr,tglEarlyReadSerialize)) {
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLEarlyReadLive",live);live->release();
 			}
@@ -21465,6 +21552,16 @@ void XE::wrapTGLHostSubmit(void *streamer,uint32_t flags) {
    __atomic_store_n(&tglCPSCounts[9],ptr,__ATOMIC_RELAXED);
    const auto expected=__atomic_load_n(&tglCPSCounts[3],__ATOMIC_RELAXED);
    __atomic_fetch_add(&tglCPSCounts[ptr==expected?10:11],1,__ATOMIC_RELAXED);
+   if(__atomic_load_n(&wexCtxWaPairs,__ATOMIC_RELAXED)>3) {
+    if(ptr==expected) {
+     const auto sm=*reinterpret_cast<volatile uint32_t *>(b+0xE18C);
+     __atomic_fetch_add(&wexCtxWaStat[0],1,__ATOMIC_RELAXED);
+     if(sm!=UINT32_MAX && (sm&0x8000))__atomic_fetch_add(&wexCtxWaStat[1],1,__ATOMIC_RELAXED);
+     __atomic_store_n(&wexCtxWaStat[2],sm,__ATOMIC_RELAXED);
+     __atomic_store_n(&wexCtxWaStat[3],*reinterpret_cast<volatile uint32_t *>(b+0x7018),__ATOMIC_RELAXED);
+     __atomic_store_n(&wexCtxWaStat[4],*reinterpret_cast<volatile uint32_t *>(b+0x7300),__ATOMIC_RELAXED);
+    } else __atomic_fetch_add(&wexCtxWaStat[5],1,__ATOMIC_RELAXED);
+   }
    __atomic_fetch_add(&tglCPSCounts[(v&0x200)?6:7],1,__ATOMIC_RELAXED);
    __atomic_fetch_add(&tglCPSCounts[5],1,__ATOMIC_RELAXED);
   }

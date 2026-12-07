@@ -188,6 +188,8 @@
   "-wex-tc3-legacy": [],
   "-wex-tc4-legacy": [],
   "-wex-noccs": [],
+  "-wex-ctxwa": [],
+  "-wex-gtgov": [],
   "-wex-s0-csb-resync": [],
   "-wex-d13-dc9-pwroff": [],
   "-wex-aud-apple-unplug": [],
