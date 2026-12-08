@@ -16341,13 +16341,43 @@ bool XE::wrapTGLCSBInit(void *streamer,void *owner,void *loop,void *scheduler,un
  }
  return ok;
 }
+// A render-domain reset (RCS/CCS share one on Gen12) also clears the L3 cache
+// control table LNCFCMOCS0..31 (0xB020-0xB09C, two 16-bit L3CC entries each)
+// and the CCS error mask (0x1A0B4). The donor programs them only at start, so
+// after a reset every compute context restore stalls 100-600 ms until reboot.
+// Record them once from a live render engine and write them back on reset, as
+// Linux reprograms the L3CC table on every render reset.
+constexpr uint32_t tglL3CCBase=0xB020,tglL3CCCount=32,tglCCSEMR=0x1A0B4;
+uint32_t tglL3CCValues[tglL3CCCount+1] {};
+bool tglL3CCRecorded {};
+uint32_t tglRenderDomainBase(const TGLCSBIO &io) {return io.modeReg>=0x29C ? io.modeReg-0x29C : 0;}
+void tglRecordL3CC(TGLCSBIO &io) {
+ if (tglL3CCRecorded || tglRenderDomainBase(io)!=0x2000) return;
+ io.acquire();uint32_t v[tglL3CCCount+1];
+ for (uint32_t i=0;i<=tglL3CCCount;++i) {
+  v[i]=*reinterpret_cast<volatile uint32_t *>(io.bar+(i<tglL3CCCount ? tglL3CCBase+4*i : tglCCSEMR));
+  if (v[i]==UINT32_MAX) return; // not powered up yet: try again on a later event
+ }
+ memcpy(tglL3CCValues,v,sizeof(v));tglL3CCRecorded=true;
+}
+void tglRestoreL3CC(void *streamer) {
+ if (!tglL3CCRecorded) return;
+ TGLCSBIO io(streamer,0);const auto base=tglRenderDomainBase(io);
+ if (base!=0x2000 && base!=0x1A000) return;
+ io.acquire();
+ for (uint32_t i=0;i<=tglL3CCCount;++i)
+  *reinterpret_cast<volatile uint32_t *>(io.bar+(i<tglL3CCCount ? tglL3CCBase+4*i : tglCCSEMR))=tglL3CCValues[i];
+ (void)*reinterpret_cast<volatile uint32_t *>(io.bar+tglL3CCBase); // posting read
+}
 void XE::wrapTGLCSBWake(void *streamer) { tglCSBInitialize(streamer); }
 void XE::wrapTGLCSBReset(void *streamer) {
+ tglRestoreL3CC(streamer);
  tglCSBInitialize(streamer);
  FunctionCast(wrapTGLCSBReset,callbackXE->orgTGLCSBReset)(streamer);
 }
 void XE::wrapTGLCSBProcess(void *streamer,uint32_t flags) {
  TGLCSBIO io(streamer,flags);auto &engine=tglCSBEngines[io.engine];
+ tglRecordL3CC(io);
  if (engine.streamer!=streamer ||
   *reinterpret_cast<uint32_t *>(io.streamer+0x1C04)!=engine.state.head)
   PANIC("igfx","CSB12 native/software head mismatch e=%u",io.engine);
