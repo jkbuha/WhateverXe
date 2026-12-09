@@ -16365,9 +16365,18 @@ void tglRestoreL3CC(void *streamer) {
  TGLCSBIO io(streamer,0);const auto base=tglRenderDomainBase(io);
  if (base!=0x2000 && base!=0x1A000) return;
  io.acquire();
- for (uint32_t i=0;i<=tglL3CCCount;++i)
-  *reinterpret_cast<volatile uint32_t *>(io.bar+(i<tglL3CCCount ? tglL3CCBase+4*i : tglCCSEMR))=tglL3CCValues[i];
- (void)*reinterpret_cast<volatile uint32_t *>(io.bar+tglL3CCBase); // posting read
+ // Write only what the reset changed: a reset that kept the table writes nothing,
+ // and the CCS error mask is only touched where a reset actually cleared it.
+ // A register that reads back all-ones is not powered up; leave it alone.
+ uint32_t fixed=0,failed=0;
+ for (uint32_t i=0;i<=tglL3CCCount;++i) {
+  auto reg=reinterpret_cast<volatile uint32_t *>(io.bar+(i<tglL3CCCount ? tglL3CCBase+4*i : tglCCSEMR));
+  const uint32_t cur=*reg;
+  if (cur==tglL3CCValues[i] || cur==UINT32_MAX) continue;
+  *reg=tglL3CCValues[i];
+  if (*reg==tglL3CCValues[i]) ++fixed; else ++failed;
+ }
+ if (fixed || failed) SYSLOG("igfx","L3CC restore after reset: %u registers rewritten, %u did not read back",fixed,failed);
 }
 void XE::wrapTGLCSBWake(void *streamer) { tglCSBInitialize(streamer); }
 void XE::wrapTGLCSBReset(void *streamer) {
